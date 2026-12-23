@@ -2,6 +2,7 @@ package io.github.nbplugins.claudecodegui.process;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
@@ -51,6 +52,22 @@ class ModelMenuParserTest {
         return cases.stream();
     }
 
+    @Test
+    void skippedOptionDisplayUsesTheSameUnsupportedRules() {
+        assertTrue(ModelMenuParser.isSkippedOptionDisplay(
+                "Opus 5.6                Not supported in this version of Claude Code"));
+        assertTrue(ModelMenuParser.isSkippedOptionDisplay(
+                "Opus 5.6 · Not supported in this version of Claude Code"));
+        assertTrue(ModelMenuParser.isSkippedOptionDisplay(
+                "Default (recommended) ✔  Opus 4.1 · Not supported in this version"));
+        assertFalse(ModelMenuParser.isSkippedOptionDisplay(
+                "Haiku 5                 Image input not supported"));
+        assertTrue(ModelMenuParser.isSkippedOptionDisplay(
+                "Fable (disabled)         Claude Fable 5 is currently unavailable"));
+        assertTrue(ModelMenuParser.isSkippedOptionDisplay(
+                "Opus 5.6                Not sup"));
+    }
+
     @ParameterizedTest(name = "{0}")
     @MethodSource("testCases")
     void parse(String caseName, Path srcFile, Path expectedFile) throws Exception {
@@ -72,6 +89,12 @@ class ModelMenuParserTest {
                     "models mismatch for case '" + caseName + "'");
             assertEquals(expectedIndex, result.currentIndex(),
                     "currentIndex mismatch for case '" + caseName + "'");
+            assertTrue(expected.has("menuNumbers"),
+                    "expected JSON must include menuNumbers for case '" + caseName + "'");
+            List<Integer> expectedNumbers = new ArrayList<>();
+            expected.get("menuNumbers").forEach(n -> expectedNumbers.add(n.asInt()));
+            assertEquals(expectedNumbers, result.menuNumbers(),
+                    "menuNumbers mismatch for case '" + caseName + "'");
         }
     }
 }

@@ -1,0 +1,7 @@
+────────────────────────────────────────────────────────────────────────────────────
+  Select model
+  Switch between Claude models.
+  ❯ 1.  Default (recommended) ✔  Opus 4.1 · Not supported in this version of Claude Code
+    2.  Sonnet 5.5              Efficient for routine tasks
+
+  Enter to set as default · s to use this session only · Esc to cancel

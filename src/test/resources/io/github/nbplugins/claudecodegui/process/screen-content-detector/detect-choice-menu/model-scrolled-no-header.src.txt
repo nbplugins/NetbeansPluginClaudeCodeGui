@@ -1,0 +1,8 @@
+────────────────────────────────────────────────────────────────────────────────────
+  ↑ 4.  Fable 5.1                For your toughest challenges
+    5.  Haiku 4.5                Fastest for quick answers
+    6.  Sonnet 5                 Efficient for routine tasks
+  ❯ 7.  Opus 5                   Best for everyday, complex tasks
+     … +4 models
+
+  Enter to set as default · s to use this session only · Esc to cancel

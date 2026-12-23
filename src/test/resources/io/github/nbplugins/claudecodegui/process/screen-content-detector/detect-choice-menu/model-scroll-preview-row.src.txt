@@ -1,0 +1,9 @@
+────────────────────────────────────────────────────────────────────────────
+  Select model
+  Switch between Claude models. Your pick becomes the default for new sessions. For other/previous model names, specify with --model.
+  ↑ 5.  Sonnet 5.5
+  ❯ 5.  Sonnet 5.5 ✔           Most efficient for simpler tasks
+    6.  Opus 5.5               Best for everyday, complex tasks
+     … +4 models
+
+  Enter to set as default · s to use this session only · Esc to cancel

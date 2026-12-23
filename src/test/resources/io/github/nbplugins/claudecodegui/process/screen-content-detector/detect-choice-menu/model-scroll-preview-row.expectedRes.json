@@ -1,0 +1,16 @@
+{
+  "text": "Switch between Claude models. Your pick becomes the default for new sessions. For other/previous model names, specify with --model.",
+  "options": [
+    {
+      "display": "Sonnet 5.5 ✔           Most efficient for simpler tasks",
+      "response": "5"
+    },
+    {
+      "display": "Opus 5.5               Best for everyday, complex tasks",
+      "response": "6"
+    }
+  ],
+  "defaultOptionIndex": 0,
+  "scrollable": true,
+  "cursorNumber": 5
+}

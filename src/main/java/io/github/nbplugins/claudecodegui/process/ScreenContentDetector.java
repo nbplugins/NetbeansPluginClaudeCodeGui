@@ -175,6 +175,42 @@ public final class ScreenContentDetector {
             }
         }
 
+        // A scrolling picker can render a preview/scroll-hint row ("↑ 5. Sonnet 5.5")
+        // above the real row with the same number ("❯ 5. Sonnet 5.5 ✔ ..."). Keep only
+        // one option per response number, preferring the cursor/checked/full row.
+        boolean sawScrollMarkerRow = false;
+        for (int row : optionRows) {
+            String raw = screenLines.get(row).trim();
+            if (raw.startsWith("↑") || raw.startsWith("↓")) sawScrollMarkerRow = true;
+        }
+        List<ChoiceMenuModel.Option> uniqueOptions = new ArrayList<>();
+        List<Integer> uniqueRows = new ArrayList<>();
+        for (int oi = 0; oi < options.size(); oi++) {
+            ChoiceMenuModel.Option opt = options.get(oi);
+            int row = optionRows.get(oi);
+            int existing = -1;
+            for (int j = 0; j < uniqueOptions.size(); j++) {
+                if (uniqueOptions.get(j).response().equals(opt.response())) {
+                    existing = j;
+                    break;
+                }
+            }
+            if (existing < 0) {
+                uniqueOptions.add(opt);
+                uniqueRows.add(row);
+            } else if (isPreferredOptionRow(screenLines, row, opt,
+                    uniqueRows.get(existing), uniqueOptions.get(existing))) {
+                uniqueOptions.set(existing, opt);
+                uniqueRows.set(existing, row);
+            }
+        }
+        options = uniqueOptions;
+        optionRows = uniqueRows;
+        if (!optionRows.isEmpty()) {
+            firstOptionRow = optionRows.get(0);
+            lastOptionRow = optionRows.get(optionRows.size() - 1);
+        }
+
         // Collect per-option description: the first candidate line immediately below each
         // option line that looks like an intentional description (not a wrapped continuation
         // of the option text, not a hint line, not a separator).
@@ -240,14 +276,18 @@ public final class ScreenContentDetector {
             }
         }
 
-        // First non-blank line above the first option is the question
+        // First non-blank line above the first option is the question, except for a
+        // scroll-hint preview row that duplicates an already-collected option number.
         String question = "";
         for (int i = firstOptionRow - 1; i >= 0; i--) {
             String line = screenLines.get(i).trim();
-            if (!line.isBlank()) {
-                question = line;
-                break;
+            if (line.isBlank()) continue;
+            if (isSeparatorLine(line)) break;
+            if (OPTION_LINE.matcher(line).matches() && isDetectedOptionNumber(line, options)) {
+                continue;
             }
+            question = line;
+            break;
         }
 
         // Guard: Claude Code Ink menus always show a cursor glyph (❯ / ▶ / >) on the
@@ -293,12 +333,44 @@ public final class ScreenContentDetector {
         LOG.fine(tag + "[ScreenContentDetector] detected prompt: \"" + question + "\" options=" + options);
         // Scrolling menu: Claude marks hidden items with a leading ↑ / ↓ on the edge option
         // and/or a "… +N models" line below the list.
-        boolean scrollable = screenLines.get(firstOptionRow).trim().startsWith("\u2191")
+        boolean scrollable = sawScrollMarkerRow
+                || screenLines.get(firstOptionRow).trim().startsWith("\u2191")
                 || screenLines.get(lastOptionRow).trim().startsWith("\u2193");
         for (int i = lastOptionRow + 1; !scrollable && i < Math.min(lastOptionRow + 4, screenLines.size()); i++) {
             if (HIDDEN_ITEMS_LINE.matcher(screenLines.get(i).trim()).matches()) scrollable = true;
         }
         return Optional.of(new ChoiceMenuModel(question, options, 0, scrollable, cursorNumber));
+    }
+
+    /**
+     * Whether a duplicate-row candidate (same response number) should replace the
+     * existing one: a cursor/checked row beats a scroll-hint preview, then the longer
+     * display wins.
+     */
+    private static boolean isPreferredOptionRow(List<String> screenLines, int row,
+                                                ChoiceMenuModel.Option opt,
+                                                int existingRow, ChoiceMenuModel.Option existing) {
+        String line = screenLines.get(row).trim();
+        String existingLine = screenLines.get(existingRow).trim();
+        boolean cursor = CURSOR_LINE.matcher(line).matches();
+        boolean existingCursor = CURSOR_LINE.matcher(existingLine).matches();
+        if (cursor != existingCursor) return cursor;
+        boolean check = line.contains("✔");
+        boolean existingCheck = existingLine.contains("✔");
+        if (check != existingCheck) return check;
+        return opt.display().length() > existing.display().length();
+    }
+
+    /** Whether a trimmed option line's number matches one of the collected option responses. */
+    private static boolean isDetectedOptionNumber(String trimmedOptionLine,
+                                                  List<ChoiceMenuModel.Option> options) {
+        int number = parseOptionNumber(trimmedOptionLine);
+        if (number <= 0) return false;
+        String text = String.valueOf(number);
+        for (ChoiceMenuModel.Option option : options) {
+            if (text.equals(option.response())) return true;
+        }
+        return false;
     }
 
     /** Returns the menu number of a trimmed option line, or 0 if it cannot be parsed. */

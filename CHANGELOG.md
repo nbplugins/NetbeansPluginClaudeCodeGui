@@ -1,3 +1,4 @@
+- Fixed newer models (such as Sonnet 5.5 and Opus 5.5) missing from the model selector when the model list did not fit on the screen
 # 1.3.48 (2026-11-16)
 - Fixed the session name entered in the Save & Switch dialog not being saved to the session that was closed (affected named connection profiles, projects with several sessions, and conversations switched with /resume inside the terminal), including when choosing Restart Advanced
 # 1.3.45 (2026-10-28)

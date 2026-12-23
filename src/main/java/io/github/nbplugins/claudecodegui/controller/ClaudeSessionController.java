@@ -25,6 +25,7 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -69,6 +70,27 @@ public class ClaudeSessionController {
     private static final byte[] PTY_ARROW_DOWN = {0x1b, '[', 'B'};
     /** Pause after an arrow key before the screen is read while enumerating a scrolling menu. */
     private static final long MENU_ENUMERATION_SETTLE_MS = 120;
+    /** Pause after an arrow key when moving the cursor to a menu item. */
+    private static final long MENU_ARROW_SETTLE_MS = 120;
+    /** Screen reads to wait for the cursor to move after an arrow key. */
+    private static final int MENU_CURSOR_READ_RETRIES = 12;
+    /** Upper bound on arrow presses for one menu selection. */
+    private static final int MAX_MENU_NAV_PRESSES = 100;
+    /** Wall-clock bound on moving the menu cursor to an item. */
+    private static final long MAX_MENU_NAV_MS = 10_000L;
+    /** Screen reads to tolerate a transient redraw frame when checking a menu is still visible. */
+    private static final int MENU_SCREEN_CHECK_RETRIES = 3;
+    /** Consecutive frames with a foreign question header tolerated before aborting navigation. */
+    private static final int MENU_BAD_HEADER_FRAMES = 3;
+    /** How long a discarded enumeration is remembered to avoid re-walking the same menu. */
+    private static final long ENUMERATION_DISCARD_REUSE_MS = 2_000L;
+    /** Option labels typical of the /model menu, used when its header is not visible. */
+    private static final Pattern MODEL_MENU_OPTION_PAT =
+            Pattern.compile("(?i)\\b(Sonnet|Opus|Haiku|Fable)\\s+\\d|Default \\(recommended\\)");
+    /** Recognised /model header wording (avoid matching unrelated prompts mentioning "model"). */
+    private static final Pattern MODEL_MENU_HEADER_PAT =
+            Pattern.compile("(?i)^\\s*(?:switch between claude models\\b"
+                    + "|select (?:a )?model\\s*[:.]?\\s*$)");
 
     private static final int MAX_MODEL_DISCOVERY_ATTEMPTS = 1;
 
@@ -673,15 +695,37 @@ public class ClaudeSessionController {
     private volatile boolean modelDiscoveryInProgress = false;
     /** True while {@link MenuEnumerator} walks the cursor through a scrolling menu. */
     private volatile boolean menuEnumerationInProgress = false;
+    /** True while a verified arrow-navigation answer worker is moving the menu cursor. */
+    private volatile boolean answerNavigationInProgress = false;
+    /** True while a queued GUI prompt is being written to the terminal. */
+    private volatile boolean guiPromptSendInProgress = false;
+    /** Set by cancelPrompt to stop a running menu enumeration or answer navigation. */
+    private volatile boolean menuAbortRequested = false;
+    /** True while sendArrowsThenEnter's verified arrow navigation is running. */
+    private volatile boolean verifiedMenuNavigationInProgress = false;
+    private final Object guiPromptSendLock = new Object();
+    private final Set<Object> guiPromptSendTokens = new HashSet<>();
+    /** Enumeration result discarded because the menu could not be verified on screen. */
+    private volatile ChoiceMenuModel lastDiscardedEnumeration;
+    private volatile long lastDiscardedEnumerationAt;
 
     /** Number of model-discovery attempts made since the last session start. */
-    private int modelDiscoveryAttempts = 0;
+    private volatile int modelDiscoveryAttempts = 0;
+    private volatile int discoveryForeignRejections = 0;
 
     /** Custom model IDs from the active profile; appended to the model combo after standard models. */
     private List<String> customModelIds = List.of();
 
     /** Number of standard (CC-discovered) models; used to distinguish custom-model indices in {@link #switchModel}. */
-    private int standardModelCount = 0;
+    private volatile int standardModelCount = 0;
+
+    /**
+     * 1-based /model menu item number for each standard model, in the same order as the
+     * model list. Entries skipped by {@link ModelMenuParser} (disabled / unsupported
+     * models) leave gaps, so selecting a combo index must use this number rather than
+     * {@code index + 1}.
+     */
+    private volatile List<Integer> standardModelNumbers = List.of();
 
     /**
      * A newly detected choice menu that differs from the currently active one, held
@@ -1119,7 +1163,19 @@ public class ClaudeSessionController {
         model.setEditMode(initialMode);
 
         modelDiscoveryAttempts = 0;
+        discoveryForeignRejections = 0;
         modelComboPopulated = false;
+        modelDiscoveryInProgress = false;
+        menuEnumerationInProgress = false;
+        answerNavigationInProgress = false;
+        verifiedMenuNavigationInProgress = false;
+        menuAbortRequested = false;
+        lastDiscardedEnumeration = null;
+        lastDiscardedEnumerationAt = 0L;
+        standardModelCount = 0;
+        standardModelNumbers = List.of();
+        resetGuiPromptSendState();
+        model.setModelList(List.of(), -1);
         clearActiveChoiceMenu();
         model.setLifecycle(SessionLifecycle.STARTING);
         model.setWorkingDirectory(dir);
@@ -1261,8 +1317,17 @@ public class ClaudeSessionController {
         modelComboPopulated = false;
         modelDiscoveryInProgress = false;
         modelDiscoveryAttempts = 0;
+        discoveryForeignRejections = 0;
         customModelIds = List.of();
         standardModelCount = 0;
+        standardModelNumbers = List.of();
+        lastDiscardedEnumeration = null;
+        lastDiscardedEnumerationAt = 0L;
+        answerNavigationInProgress = false;
+        verifiedMenuNavigationInProgress = false;
+        menuEnumerationInProgress = false;
+        menuAbortRequested = false;
+        resetGuiPromptSendState();
         synchronized (recentPtyLines) { recentPtyLines.clear(); }
 
         model.setModelList(List.of(), -1);
@@ -3079,14 +3144,65 @@ public class ClaudeSessionController {
             }
             queue = guiSendQueue;
         }
+        Object sendToken = beginGuiPromptSend();
         try {
-            return queue.submit(() -> runGuiSend(text, sendGeneration,
-                    writeClock, enterClock));
+            return queue.submit(() -> {
+                try {
+                    runGuiSend(text, sendGeneration, writeClock, enterClock);
+                } finally {
+                    endGuiPromptSend(sendToken);
+                }
+            });
         } catch (java.util.concurrent.RejectedExecutionException ex) {
+            endGuiPromptSend(sendToken);
             // The session was stopped between the lookup and the submission:
             // the queue is gone, so the send is dropped with it.
             LOG.fine("sendPrompt dropped: the send queue was shut down");
             return java.util.concurrent.CompletableFuture.completedFuture(null);
+        }
+    }
+
+    private Object beginGuiPromptSend() {
+        Object token = new Object();
+        synchronized (guiPromptSendLock) {
+            guiPromptSendTokens.add(token);
+            guiPromptSendInProgress = true;
+        }
+        return token;
+    }
+
+    private void endGuiPromptSend(Object token) {
+        synchronized (guiPromptSendLock) {
+            guiPromptSendTokens.remove(token);
+            guiPromptSendInProgress = !guiPromptSendTokens.isEmpty();
+        }
+    }
+
+    private void resetGuiPromptSendState() {
+        synchronized (guiPromptSendLock) {
+            guiPromptSendTokens.clear();
+            guiPromptSendInProgress = false;
+        }
+    }
+
+    /**
+     * Waits for a verified menu-answer worker to finish before another PTY writer
+     * (a GUI prompt, model switch or discovery) starts using the same menu/TUI.
+     */
+    private void awaitMenuOperationsForPrompt(long generation) throws InterruptedException {
+        while ((answerNavigationInProgress || menuEnumerationInProgress
+                || modelDiscoveryInProgress)
+                && isProcessGenerationCurrent(generation)
+                && !Thread.currentThread().isInterrupted()) {
+            Thread.sleep(20L);
+        }
+    }
+
+    private void awaitMenuOperationsForModelChange(long generation) throws InterruptedException {
+        while ((answerNavigationInProgress || menuEnumerationInProgress)
+                && isProcessGenerationCurrent(generation)
+                && !Thread.currentThread().isInterrupted()) {
+            Thread.sleep(20L);
         }
     }
 
@@ -3120,6 +3236,12 @@ public class ClaudeSessionController {
     private void runGuiSend(String text, long sendGeneration,
                             java.util.function.LongSupplier writeClock,
                             java.util.function.LongSupplier enterClock) {
+        try {
+            awaitMenuOperationsForPrompt(sendGeneration);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return;
+        }
         synchronized (guiSendLock) {
             if (Thread.currentThread().isInterrupted()) {
                 // Another thread cancelled the queue (a stop that must take its
@@ -3854,6 +3976,18 @@ public class ClaudeSessionController {
      */
     public void cancelPrompt() {
         if (connector == null) return;
+        if (verifiedMenuNavigationInProgress || menuEnumerationInProgress) {
+            LOG.warning("cancelPrompt requesting abort of the running menu operation");
+            menuAbortRequested = true;
+            return;
+        }
+        if (modelDiscoveryInProgress || guiPromptSendInProgress) {
+            LOG.warning("cancelPrompt ignored while another PTY operation is in progress");
+            notifyPtyBusy();
+            return;
+        }
+        long cancelGeneration = currentProcessGeneration();
+        PtyTtyConnector cancelTarget = ptyConnectorFor(cancelGeneration);
         synchronized (terminalInputLine) {
             ChoiceMenuModel menu = openChoiceMenu();
             boolean pendingPicker = menu == null && pickerSwitchPending;
@@ -3875,7 +4009,7 @@ public class ClaudeSessionController {
             }
         }
         try {
-            sendCancelToPty(new byte[]{0x1b});
+            sendCancelToPty(new byte[]{0x1b}, cancelTarget);
         } catch (IOException ex) {
             LOG.warning("cancelPrompt failed: " + ex.getMessage());
         }
@@ -3945,7 +4079,16 @@ public class ClaudeSessionController {
      *
      * @param answer the answer string from the choice-menu callback
      */
-    public void writePtyAnswer(String answer) {
+    public boolean writePtyAnswer(String answer) {
+        if (answerNavigationInProgress || modelDiscoveryInProgress
+                || menuEnumerationInProgress || guiPromptSendInProgress) {
+            LOG.warning("[PTY write] answer " + answer
+                    + " ignored while another PTY operation is in progress");
+            notifyPtyBusy();
+            return false;
+        }
+        long answerGeneration = currentProcessGeneration();
+        PtyTtyConnector answerTarget = ptyConnectorFor(answerGeneration);
         rememberChoiceMenuAnswer(answer);
         // Choosing an option is the GUI consuming the picker: text typed into
         // its search box belongs to the picker, not to the next prompt. The
@@ -3972,7 +4115,7 @@ public class ClaudeSessionController {
         try {
             if (answer == null) {
                 LOG.fine("[PTY write] \\x1b (Cancel/ESC)");
-                sendCancelToPty(new byte[]{0x1b});
+                sendCancelToPty(new byte[]{0x1b}, answerTarget);
             } else if (answer.startsWith("MULTI:")) {
                 Set<String> wanted = new HashSet<>();
                 for (String d : answer.substring(6).split(",")) wanted.add(d.strip());
@@ -3992,25 +4135,29 @@ public class ClaudeSessionController {
                 Thread t = new Thread(() -> {
                     try {
                         for (String digit : toggles) {
-                            writePty(digit.strip());
+                            writePty(digit.strip(), answerTarget);
                             Thread.sleep(100);
                         }
                         // Right arrow to submit the selection
-                        writePtyAnsweringMenu(new byte[]{0x1b, '[', 'C'});
+                        writePtyAnsweringMenu(new byte[]{0x1b, '[', 'C'}, answerTarget);
                     } catch (IOException ex) {
                         LOG.warning("writePtyAnswer MULTI write failed: " + ex.getMessage());
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                     } finally {
-                        // The checkbox menu stays open in the TUI until the
-                        // submitting arrow above, so terminal input arriving
-                        // meanwhile is still the menu's (see the TYPE branch).
-                        synchronized (terminalInputLine) {
-                            completeTerminalMenu(openChoiceMenu());
+                        if (isProcessGenerationCurrent(answerGeneration)) {
+                            // The checkbox menu stays open in the TUI until the
+                            // submitting arrow above, so terminal input arriving
+                            // meanwhile is still the menu's (see the TYPE branch).
+                            synchronized (terminalInputLine) {
+                                completeTerminalMenu(openChoiceMenu());
+                            }
+                            clearActiveChoiceMenu();
+                            answerNavigationInProgress = false;
                         }
-                        clearActiveChoiceMenu();
                     }
                 }, "pty-multiselect");
+                answerNavigationInProgress = true;
                 t.setDaemon(true);
                 t.start();
             } else if (answer.startsWith("MULTI_TYPE:")) {
@@ -4036,7 +4183,7 @@ public class ClaudeSessionController {
                                     return m != null ? m.options() : List.of();
                                 });
                         for (String digit : computeCheckboxToggles(wanted, currentOptions)) {
-                            writePty(digit.strip());
+                            writePty(digit.strip(), answerTarget);
                             Thread.sleep(100);
                         }
                         // 2. Re-read screen to find current ❯ position
@@ -4048,32 +4195,36 @@ public class ClaudeSessionController {
                                 ? new byte[]{0x1b, '[', 'A'}
                                 : new byte[]{0x1b, '[', 'B'};
                         for (int i = 0; i < Math.abs(delta); i++) {
-                            writePty(arrow);
+                            writePty(arrow, answerTarget);
                             Thread.sleep(80);
                         }
                         // 4. Type text
                         Thread.sleep(100);
-                        writePty(typeText);
+                        writePty(typeText, answerTarget);
                         // 5. Move cursor off type-input field (up arrow)
                         Thread.sleep(100);
-                        writePty(new byte[]{0x1b, '[', 'A'});
+                        writePty(new byte[]{0x1b, '[', 'A'}, answerTarget);
                         // 6. Submit with right arrow
                         Thread.sleep(100);
-                        writePtyAnsweringMenu(new byte[]{0x1b, '[', 'C'});
+                        writePtyAnsweringMenu(new byte[]{0x1b, '[', 'C'}, answerTarget);
                     } catch (IOException ex) {
                         LOG.warning("writePtyAnswer MULTI_TYPE write failed: " + ex.getMessage());
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                     } finally {
-                        // The menu stays open in the TUI until the submitting
-                        // arrow above, so terminal input arriving meanwhile is
-                        // still the menu's (see the TYPE branch).
-                        synchronized (terminalInputLine) {
-                            completeTerminalMenu(openChoiceMenu());
+                        if (isProcessGenerationCurrent(answerGeneration)) {
+                            // The menu stays open in the TUI until the submitting
+                            // arrow above, so terminal input arriving meanwhile is
+                            // still the menu's (see the TYPE branch).
+                            synchronized (terminalInputLine) {
+                                completeTerminalMenu(openChoiceMenu());
+                            }
+                            clearActiveChoiceMenu();
+                            answerNavigationInProgress = false;
                         }
-                        clearActiveChoiceMenu();
                     }
                 }, "pty-multitype");
+                answerNavigationInProgress = true;
                 t.setDaemon(true);
                 t.start();
             } else if (answer.startsWith("TYPE:")) {
@@ -4101,7 +4252,7 @@ public class ClaudeSessionController {
                                     // recorder's lock: input classified between
                                     // them would still see the old option.
                                     synchronized (terminalInputLine) {
-                                        writePty(arrow);
+                                        writePty(arrow, answerTarget);
                                         // The TUI cursor is on the next option now:
                                         // terminal input arriving during the pause
                                         // belongs to that option, not to the one the
@@ -4112,12 +4263,12 @@ public class ClaudeSessionController {
                                 }
                                 Thread.sleep(100);
                             }
-                            writePty(text);
+                            writePty(text, answerTarget);
                             Thread.sleep(200);
-                            writePtyAnsweringMenu("\r");
+                            writePtyAnsweringMenu("\r", answerTarget);
                         } else {
                             synchronized (terminalInputLine) {
-                                writePty(digit);
+                                writePty(digit, answerTarget);
                                 // The digit activates the type-input option: its
                                 // editor holds the cursor, so a digit typed during
                                 // the pause is text for it, not a selection of
@@ -4125,26 +4276,30 @@ public class ClaudeSessionController {
                                 trackForwardedMenuFocus(current, targetIdx);
                             }
                             Thread.sleep(200);
-                            writePty(text);
+                            writePty(text, answerTarget);
                             Thread.sleep(200);
-                            writePtyAnsweringMenu("\r");
+                            writePtyAnsweringMenu("\r", answerTarget);
                         }
                     } catch (IOException ex) {
                         LOG.warning("writePtyAnswer TYPE write failed: " + ex.getMessage());
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                     } finally {
-                        // The menu is still open in the TUI until the Enter above
-                        // reaches it, and terminal input arriving meanwhile (a
-                        // typed answer submitted with Enter) is the menu's, not a
-                        // prompt: the context must stay until the answer is
-                        // actually forwarded.
-                        synchronized (terminalInputLine) {
-                            completeTerminalMenu(openChoiceMenu());
+                        if (isProcessGenerationCurrent(answerGeneration)) {
+                            // The menu is still open in the TUI until the Enter above
+                            // reaches it, and terminal input arriving meanwhile (a
+                            // typed answer submitted with Enter) is the menu's, not a
+                            // prompt: the context must stay until the answer is
+                            // actually forwarded.
+                            synchronized (terminalInputLine) {
+                                completeTerminalMenu(openChoiceMenu());
+                            }
+                            clearActiveChoiceMenu();
+                            answerNavigationInProgress = false;
                         }
-                        clearActiveChoiceMenu();
                     }
                 }, "pty-typeinput");
+                answerNavigationInProgress = true;
                 t.setDaemon(true);
                 t.start();
             } else if (answer.startsWith("ARROW:")) {
@@ -4157,7 +4312,7 @@ public class ClaudeSessionController {
                     // The picker closes on that Enter: until then its entry
                     // stays the context for terminal input (see the TYPE
                     // branch), and it is retired together with the Enter.
-                    writePtyAnsweringMenu("\r");
+                    writePtyAnsweringMenu("\r", answerTarget);
                     clearActiveChoiceMenu();
                 } else {
                     byte[] arrow = delta < 0 ? new byte[]{0x1b, '[', 'A'} : new byte[]{0x1b, '[', 'B'};
@@ -4169,31 +4324,36 @@ public class ClaudeSessionController {
                                 // recorder's lock: input classified between them
                                 // would still see the old option.
                                 synchronized (terminalInputLine) {
-                                    writePty(arrow);
+                                    writePty(arrow, answerTarget);
                                     trackForwardedMenuFocus(current, currentIdx + (idx + 1) * step);
                                 }
                                 Thread.sleep(80);
                             }
-                            writePtyAnsweringMenu("\r");
+                            writePtyAnsweringMenu("\r", answerTarget);
                         } catch (IOException ex) {
                             LOG.warning("writePtyAnswer ARROW write failed: " + ex.getMessage());
                         } catch (InterruptedException ie) {
                             Thread.currentThread().interrupt();
                         } finally {
-                            // The picker stays open in the TUI until the
-                            // submitting Enter above, so terminal input
-                            // arriving meanwhile is still the menu's.
-                            synchronized (terminalInputLine) {
-                                completeTerminalMenu(openChoiceMenu());
+                            if (isProcessGenerationCurrent(answerGeneration)) {
+                                // The picker stays open in the TUI until the
+                                // submitting Enter above, so terminal input
+                                // arriving meanwhile is still the menu's.
+                                synchronized (terminalInputLine) {
+                                    completeTerminalMenu(openChoiceMenu());
+                                }
+                                clearActiveChoiceMenu();
+                                answerNavigationInProgress = false;
                             }
-                            clearActiveChoiceMenu();
                         }
                     }, "pty-arrow-select");
+                    answerNavigationInProgress = true;
                     t.setDaemon(true);
                     t.start();
                 }
             } else {
                 ChoiceMenuModel current = detectCurrentMenu();
+                ChoiceMenuModel activeMenu = model.getActiveChoiceMenu();
                 // currentHasTextInput = PTY cursor (❯) is on a text-input option (re-read from
                 // screen); digits go into its text field, so use arrow-key navigation instead.
                 int currentIdx2 = current != null ? current.defaultOptionIndex() : 0;
@@ -4206,7 +4366,7 @@ public class ClaudeSessionController {
                     int delta = targetIdx - currentIdx;
                     LOG.fine("[PTY write] ARROW-digit targetIdx=" + targetIdx + " currentIdx=" + currentIdx + " delta=" + delta);
                     if (delta == 0) {
-                        writePtyAnsweringMenu("\r");
+                        writePtyAnsweringMenu("\r", answerTarget);
                         clearActiveChoiceMenu();
                     } else {
                         byte[] arrow = delta < 0 ? new byte[]{0x1b, '[', 'A'} : new byte[]{0x1b, '[', 'B'};
@@ -4222,46 +4382,57 @@ public class ClaudeSessionController {
                                     // selects an ordinary option as more editor
                                     // text, and the prompt after it with it.
                                     synchronized (terminalInputLine) {
-                                        writePty(arrow);
+                                        writePty(arrow, answerTarget);
                                         trackForwardedMenuFocus(current, currentIdx + (i + 1) * step);
                                     }
                                     Thread.sleep(80);
                                 }
-                                writePtyAnsweringMenu("\r");
+                                writePtyAnsweringMenu("\r", answerTarget);
                             } catch (IOException ex) {
                                 LOG.warning("writePtyAnswer ARROW-digit write failed: " + ex.getMessage());
                             } catch (InterruptedException ie) {
                                 Thread.currentThread().interrupt();
                             } finally {
-                                // The type-input option keeps the menu open
-                                // until the submitting Enter above, so terminal
-                                // input arriving meanwhile is still the menu's.
-                                synchronized (terminalInputLine) {
-                                    completeTerminalMenu(openChoiceMenu());
+                                if (isProcessGenerationCurrent(answerGeneration)) {
+                                    // The type-input option keeps the menu open
+                                    // until the submitting Enter above, so terminal
+                                    // input arriving meanwhile is still the menu's.
+                                    synchronized (terminalInputLine) {
+                                        completeTerminalMenu(openChoiceMenu());
+                                    }
+                                    clearActiveChoiceMenu();
+                                    answerNavigationInProgress = false;
                                 }
-                                clearActiveChoiceMenu();
                             }
                         }, "pty-arrow-digit");
+                        answerNavigationInProgress = true;
                         t.setDaemon(true);
                         t.start();
                     }
                 } else if (answer.matches("[0-9]{2,}") && menuCursorNumber(current) > 0) {
                     // Items 10+ cannot be typed (a digit selects immediately): move the PTY
-                    // cursor onto the item with arrow keys, then Enter.
-                    int delta = Integer.parseInt(answer) - menuCursorNumber(current);
-                    LOG.fine("[PTY write] ARROW-number answer=" + answer + " delta=" + delta);
-                    sendArrowsThenEnter(delta, "pty-arrow-number");
+                    // cursor onto the item with arrow keys, then Enter. Anchor navigation to
+                    // the menu the user answered (the active panel menu), not to whatever
+                    // prompt a fresh screen read might already show.
+                    int target = Integer.parseInt(answer);
+                    ChoiceMenuModel expectedMenu = activeMenu != null ? activeMenu : current;
+                    int fallbackCursor = menuCursorNumber(expectedMenu);
+                    LOG.fine("[PTY write] ARROW-number answer=" + answer
+                            + " from=" + fallbackCursor);
+                    sendArrowsThenEnter(target, fallbackCursor, expectedMenu,
+                            answerGeneration, answerTarget, "pty-arrow-number");
                 } else {
                     boolean isMenuDigit = answer.matches("[0-9]");
                     String toWrite = isMenuDigit ? answer : answer + "\r";
                     LOG.fine("[PTY write] " + toWrite.replace("\r", "\\r").replace("\n", "\\n"));
-                    writePty(toWrite);
+                    writePty(toWrite, answerTarget);
                     clearActiveChoiceMenu();
                 }
             }
         } catch (IOException ex) {
             LOG.warning("writePtyAnswer failed: " + ex.getMessage());
         }
+        return true;
     }
 
     /** Menu number under the PTY cursor according to {@code menu}, or 0 if unknown. */
@@ -4271,32 +4442,446 @@ public class ClaudeSessionController {
         return active != null ? active.cursorNumber() : 0;
     }
 
-    /** Presses Down (delta &gt; 0) or Up (delta &lt; 0) {@code |delta|} times, then Enter, on a daemon thread. */
-    private void sendArrowsThenEnter(int delta, String threadName) {
+    /**
+     * Moves the menu cursor onto item {@code targetMenuNumber} on a daemon thread
+     * and presses Enter. The movement is verified against the rendered screen after
+     * every arrow press when screen content is available, because disabled menu
+     * rows are not selectable and a fixed arrow count would stop on the wrong item.
+     * If no screen content is available (headless tests), the movement falls back to
+     * {@code target - fallbackCursor} arrows.
+     */
+    private void sendArrowsThenEnter(int targetMenuNumber, int fallbackCursor,
+                                     ChoiceMenuModel expectedMenu, long generation,
+                                     PtyTtyConnector target, String threadName) {
+        answerNavigationInProgress = true;
+        verifiedMenuNavigationInProgress = true;
+        menuAbortRequested = false;
+        // (Flag set before the thread starts so pollScreenState and flushPendingPrompt
+        // cannot clear or re-enumerate the menu while the worker moves the cursor.)
         Thread t = new Thread(() -> {
+            boolean handledAbort = false;
+            boolean selectionSubmitted = false;
             try {
-                byte[] arrow = delta < 0 ? PTY_ARROW_UP : PTY_ARROW_DOWN;
-                for (int i = 0; i < Math.abs(delta); i++) {
-                    writePty(arrow);
-                    Thread.sleep(80);
+                if (moveMenuCursorTo(targetMenuNumber, fallbackCursor, true,
+                        expectedMenu, false, target, threadName)) {
+                    if (menuAbortRequested) {
+                        handledAbort = true;
+                        LOG.fine(threadName + ": navigation cancelled by user");
+                        cancelMenuOnAbort(target);
+                    } else {
+                        selectionSubmitted = true;
+                        writePtyAnsweringMenu("\r", target);
+                    }
+                } else if (menuAbortRequested) {
+                    handledAbort = true;
+                    LOG.fine(threadName + ": navigation cancelled by user");
+                    cancelMenuOnAbort(target);
+                } else if (expectedMenu != null && isMenuOnScreen(expectedMenu)) {
+                    LOG.warning(threadName + ": cannot select item " + targetMenuNumber + ", closing menu");
+                    synchronized (terminalInputLine) {
+                        if (isConversationPicker(expectedMenu) || pickerSwitchPending) {
+                            restorePickerSwitch();
+                        }
+                        discardPickerSearchText();
+                        writePty(PTY_ESC, target);
+                    }
+                    notifyMenuSelectionFailed();
+                } else {
+                    LOG.warning(threadName + ": cannot select item " + targetMenuNumber
+                            + "; the answered menu is gone, leaving the screen untouched");
+                    notifyMenuSelectionFailed();
                 }
-                writePtyAnsweringMenu("\r");
             } catch (IOException ex) {
                 LOG.warning(threadName + " write failed: " + ex.getMessage());
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
             } finally {
-                // The menu stays open in the TUI until the submitting Enter
-                // above, so terminal input arriving meanwhile is still the
-                // menu's (see the other answer workers).
-                synchronized (terminalInputLine) {
-                    completeTerminalMenu(openChoiceMenu());
+                if (isProcessGenerationCurrent(generation)) {
+                    if (menuAbortRequested && !handledAbort && !selectionSubmitted
+                            && expectedMenu != null && isMenuOnScreen(expectedMenu)) {
+                        try {
+                            cancelMenuOnAbort(target);
+                        } catch (IOException ex) {
+                            LOG.fine(threadName + ": late cancel failed: " + ex.getMessage());
+                        }
+                    }
+                    // The menu stays open in the TUI until the submitting Enter
+                    // above, so terminal input arriving meanwhile is still the
+                    // menu's (see the other answer workers).
+                    synchronized (terminalInputLine) {
+                        completeTerminalMenu(openChoiceMenu());
+                    }
+                    clearActiveChoiceMenu();
+                    answerNavigationInProgress = false;
+                    verifiedMenuNavigationInProgress = false;
+                    menuAbortRequested = false;
                 }
-                clearActiveChoiceMenu();
             }
         }, threadName);
         t.setDaemon(true);
         t.start();
+    }
+
+    /**
+     * Moves the menu cursor to {@code targetMenuNumber} with arrow keys, re-reading
+     * the screen after each press when it shows content. Returns {@code true} only
+     * when the cursor is known to be on the target item of the same menu, so the
+     * caller can safely submit with Enter. A different prompt replacing the menu
+     * aborts the movement instead of selecting an item of the wrong prompt.
+     *
+     * @param allowBlindWhenBlank if {@code true} and the screen has no content
+     *                            (headless tests), presses {@code target - fallback}
+     *                            arrows without verification
+     */
+    private boolean moveMenuCursorTo(int targetMenuNumber, int fallbackCursor,
+                                     boolean allowBlindWhenBlank, ChoiceMenuModel expectedMenu,
+                                     boolean requireModelMenu, PtyTtyConnector target,
+                                     String threadName)
+            throws IOException, InterruptedException {
+        if (isScreenBlank() && allowBlindWhenBlank && connector == null) {
+            // No live PTY and no screen content (headless tests): fall back to counting arrows.
+            int delta = targetMenuNumber - fallbackCursor;
+            byte[] arrow = delta < 0 ? PTY_ARROW_UP : PTY_ARROW_DOWN;
+            for (int i = 0; i < Math.abs(delta); i++) {
+                writePty(arrow, target);
+                Thread.sleep(MENU_ARROW_SETTLE_MS);
+            }
+            return true;
+        }
+        long deadlineNanos = System.nanoTime() + MAX_MENU_NAV_MS * 1_000_000L;
+        long identityDeadlineNanos = Math.min(deadlineNanos,
+                System.nanoTime() + 3_000_000_000L);
+        ChoiceMenuModel first = null;
+        boolean sawMenu = false;
+        for (int attempt = 0; attempt < MENU_BAD_HEADER_FRAMES
+                && !menuAbortRequested; attempt++) {
+            Optional<ChoiceMenuModel> candidate = waitForMenu(identityDeadlineNanos);
+            if (candidate.isEmpty()) break;
+            sawMenu = true;
+            if (expectedMenu != null) {
+                if (isSameVisibleMenu(expectedMenu, candidate.get())) {
+                    first = candidate.get();
+                    break;
+                }
+            } else if (!requireModelMenu || isModelMenu(candidate.get())) {
+                first = candidate.get();
+                break;
+            }
+            if (attempt + 1 < MENU_BAD_HEADER_FRAMES) {
+                long remainingMs = (identityDeadlineNanos - System.nanoTime()) / 1_000_000L;
+                if (remainingMs <= 0) break;
+                Thread.sleep(Math.min(MENU_ARROW_SETTLE_MS, remainingMs));
+            }
+        }
+        if (first == null) {
+            if (sawMenu) {
+                LOG.warning(threadName + ": a different prompt is shown, cannot select item "
+                        + targetMenuNumber);
+            } else {
+                LOG.warning(threadName + ": menu not visible, cannot select item "
+                        + targetMenuNumber);
+            }
+            return false;
+        }
+        int cursor = first.cursorNumber();
+        String expectedText = first.text();
+        List<ChoiceMenuModel.Option> knownOptions = new ArrayList<>(first.options());
+        Set<Integer> visited = new HashSet<>();
+        visited.add(cursor);
+        for (int presses = 0;
+                cursor != targetMenuNumber && presses < MAX_MENU_NAV_PRESSES
+                        && System.nanoTime() < deadlineNanos && !menuAbortRequested;
+                presses++) {
+            byte[] arrow = targetMenuNumber > cursor ? PTY_ARROW_DOWN : PTY_ARROW_UP;
+            writePty(arrow, target);
+            int next = waitForMenuCursorAfterKey(cursor, expectedText, knownOptions,
+                    deadlineNanos);
+            if (menuAbortRequested) return false;
+            if (next <= 0) {
+                LOG.warning(threadName + ": menu disappeared or changed while moving cursor to item "
+                        + targetMenuNumber);
+                return false;
+            }
+            if (next == cursor) {
+                LOG.warning(threadName + ": cursor stuck at item " + cursor
+                        + ", cannot reach item " + targetMenuNumber);
+                return false;
+            }
+            if (!visited.add(next)) {
+                LOG.warning(threadName + ": cursor oscillates around item " + targetMenuNumber);
+                return false;
+            }
+            cursor = next;
+        }
+        if (cursor != targetMenuNumber) {
+            LOG.warning(threadName + ": could not reach item " + targetMenuNumber
+                    + ", cursor at " + cursor);
+            return false;
+        }
+        return true;
+    }
+
+    /** Best-effort recognition of the {@code /model} menu by header, labels or known models. */
+    boolean isModelMenu(ChoiceMenuModel menu) {
+        String text = menu.text();
+        if (text != null && MODEL_MENU_HEADER_PAT.matcher(text).find()) {
+            return true;
+        }
+        // Only fall back to option labels when the question is the scroll indicator
+        // or a wrapped/tail fragment of the /model header (it mentions "model");
+        // this avoids matching pickers or dialogs whose titles merely mention a model.
+        if (text != null && !text.isBlank() && !isScrollIndicator(text)
+                && !text.toLowerCase(java.util.Locale.ROOT).contains("model")) {
+            return false;
+        }
+        List<String> knownModels = new ArrayList<>(model.getAvailableModels());
+        knownModels.addAll(customModelIds);
+        int hits = 0;
+        int total = 0;
+        for (ChoiceMenuModel.Option option : menu.options()) {
+            String display = option.display();
+            if (display == null) continue;
+            total++;
+            boolean hit = MODEL_MENU_OPTION_PAT.matcher(display).find();
+            if (!hit) {
+                for (String known : knownModels) {
+                    if (known != null && !known.isBlank()
+                            && displayContainsModelName(display, known)) {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if (hit) hits++;
+        }
+        return total >= 2 && hits == total;
+    }
+
+    /** Whether the screen currently shows the {@code /model} menu. */
+    private boolean isModelMenuOnScreen() {
+        Optional<ChoiceMenuModel> current =
+                screenContentDetector.detectChoiceMenu(screenLines.get());
+        return current.isPresent() && isModelMenu(current.get());
+    }
+
+    /** Finds the option with response equal to {@code menuNumber}, or {@code null}. */
+    private static ChoiceMenuModel.Option findOption(ChoiceMenuModel menu, int menuNumber) {
+        String number = String.valueOf(menuNumber);
+        for (ChoiceMenuModel.Option option : menu.options()) {
+            if (number.equals(option.response())) return option;
+        }
+        return null;
+    }
+
+    /**
+     * Whether an option display still refers to the model at combo {@code index}
+     * (returns {@code true} when no name is known for that index).
+     */
+    boolean optionDisplayMatchesModel(String display, int index) {
+        List<String> models = model.getAvailableModels();
+        if (index < 0 || index >= models.size()) return true;
+        String name = models.get(index);
+        if (name == null || name.isBlank()) return true;
+        if (display == null) return false;
+        if (displayContainsModelName(display, name)) {
+            // Reject when the row actually names a longer known variant, e.g.
+            // "Opus 4.7" must not match the "Opus 4.7 with 1M context" row.
+            for (int j = 0; j < models.size(); j++) {
+                if (j == index) continue;
+                String other = models.get(j);
+                if (other != null && other.startsWith(name + " ")
+                        && displayContainsModelName(display, other)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        String trimmed = display.trim();
+        if (trimmed.length() >= 3 && name.startsWith(trimmed)) {
+            for (int j = 0; j < models.size(); j++) {
+                if (j == index) continue;
+                if (trimmed.equals(models.get(j))) return false;
+            }
+            return true;
+        }
+        // The "(currently X)" hint may be replaced with the full model id from the
+        // untruncated hint line while the menu row itself is truncated at the terminal edge.
+        int currently = display.indexOf("(currently ");
+        if (currently >= 0) {
+            String rest = display.substring(currently + "(currently ".length());
+            int close = rest.indexOf(')');
+            if (close >= 0) rest = rest.substring(0, close);
+            rest = rest.trim();
+            if (!rest.isEmpty() && name.startsWith(rest)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether {@code display} contains {@code name} as a complete label, not as a
+     * prefix of a longer sibling name (e.g. "Opus 5" inside "Opus 5.5").
+     */
+    private static boolean displayContainsModelName(String display, String name) {
+        int from = 0;
+        while (true) {
+            int idx = display.indexOf(name, from);
+            if (idx < 0) return false;
+            int end = idx + name.length();
+            if (end == display.length()) return true;
+            char next = display.charAt(end);
+            if (Character.isWhitespace(next) || next == ')' || next == '·') return true;
+            from = idx + 1;
+        }
+    }
+
+    /** Verifies the target row currently under the cursor still matches the chosen model. */
+    private boolean isTargetModelRowOnScreen(int menuNumber, int index)
+            throws InterruptedException {
+        for (int i = 0; i < MENU_SCREEN_CHECK_RETRIES; i++) {
+            Optional<ChoiceMenuModel> current =
+                    screenContentDetector.detectChoiceMenu(screenLines.get());
+            if (current.isPresent()) {
+                ChoiceMenuModel.Option target = findOption(current.get(), menuNumber);
+                if (target != null) {
+                    return optionDisplayMatchesModel(target.display(), index);
+                }
+            }
+            if (i + 1 < MENU_SCREEN_CHECK_RETRIES) Thread.sleep(MENU_ARROW_SETTLE_MS);
+        }
+        return false;
+    }
+
+    /** Whether the screen supplier has no usable content (e.g. an uninitialised widget). */
+    private boolean isScreenBlank() {
+        List<String> lines = screenLines.get();
+        if (lines == null) return true;
+        for (String line : lines) {
+            if (line != null && !line.isBlank()) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Waits after an arrow press until the visible menu cursor moves away from
+     * {@code previous}. Returns the new cursor number, {@code previous} if the same
+     * menu did not react, or 0 if the menu disappeared or a different prompt replaced it.
+     * Options must overlap the known options with identical labels even when the
+     * question text is unchanged, so a same-titled different prompt is not navigated.
+     * A late verification read catches a redraw slower than the normal read budget.
+     */
+    private int waitForMenuCursorAfterKey(int previous, String expectedText,
+                                          List<ChoiceMenuModel.Option> knownOptions,
+                                          long deadlineNanos)
+            throws InterruptedException {
+        ChoiceMenuModel lastSame = null;
+        int badHeaderFrames = 0;
+        for (int i = 0; i < MENU_CURSOR_READ_RETRIES
+                && System.nanoTime() < deadlineNanos && !menuAbortRequested; i++) {
+            long remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L;
+            if (remainingMs <= 0) break;
+            Thread.sleep(Math.min(MENU_ARROW_SETTLE_MS, remainingMs));
+            Optional<ChoiceMenuModel> menu =
+                    screenContentDetector.detectChoiceMenu(screenLines.get());
+            if (menu.isPresent() && menu.get().cursorNumber() > 0) {
+                if (incompatibleMenuHeader(expectedText, menu.get())) {
+                    // A reflow can briefly resolve another line as the question; only
+                    // consecutive incompatible frames mean the menu was replaced.
+                    if (++badHeaderFrames >= MENU_BAD_HEADER_FRAMES) {
+                        LOG.fine("[menu nav] a different prompt replaced the menu");
+                        return 0;
+                    }
+                    continue;
+                }
+                badHeaderFrames = 0;
+                if (isSameNavigableMenu(menu.get(), expectedText, knownOptions)) {
+                    mergeKnownOptions(knownOptions, menu.get().options());
+                    lastSame = menu.get();
+                    if (menu.get().cursorNumber() != previous) {
+                        return menu.get().cursorNumber();
+                    }
+                }
+            }
+        }
+        if (lastSame != null) {
+            long remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L;
+            if (remainingMs <= 0) return lastSame.cursorNumber();
+            // The TUI redraw may simply be slower than the normal read budget.
+            Thread.sleep(Math.min(MENU_ARROW_SETTLE_MS * 3, remainingMs));
+            Optional<ChoiceMenuModel> late =
+                    screenContentDetector.detectChoiceMenu(screenLines.get());
+            if (late.isPresent() && late.get().cursorNumber() > 0
+                    && isSameNavigableMenu(late.get(), expectedText, knownOptions)) {
+                mergeKnownOptions(knownOptions, late.get().options());
+                return late.get().cursorNumber();
+            }
+            return 0;
+        }
+        return 0;
+    }
+
+    private static boolean incompatibleMenuHeader(String expectedText, ChoiceMenuModel menu) {
+        return !menuTextsCompatible(expectedText, menu.text());
+    }
+
+    private static boolean isSameNavigableMenu(ChoiceMenuModel menu, String expectedText,
+                                               List<ChoiceMenuModel.Option> knownOptions) {
+        if (incompatibleMenuHeader(expectedText, menu)) return false;
+        return optionsOverlapKnown(menu.options(), knownOptions);
+    }
+
+    private static boolean optionsOverlapKnown(List<ChoiceMenuModel.Option> visible,
+                                               List<ChoiceMenuModel.Option> known) {
+        boolean overlap = false;
+        for (ChoiceMenuModel.Option o : visible) {
+            for (ChoiceMenuModel.Option k : known) {
+                if (Objects.equals(k.response(), o.response())) {
+                    if (!displayMatches(k.display(), o.display())) return false;
+                    overlap = true;
+                    break;
+                }
+            }
+        }
+        return overlap;
+    }
+
+    private static void mergeKnownOptions(List<ChoiceMenuModel.Option> known,
+                                          List<ChoiceMenuModel.Option> visible) {
+        for (ChoiceMenuModel.Option o : visible) {
+            boolean found = false;
+            for (int i = 0; i < known.size(); i++) {
+                if (Objects.equals(known.get(i).response(), o.response())) {
+                    ChoiceMenuModel.Option old = known.get(i);
+                    // Keep the fuller label when a reflowed frame shows a truncated one.
+                    if (o.display() != null && (old.display() == null
+                            || o.display().length() >= old.display().length())) {
+                        known.set(i, o);
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) known.add(o);
+        }
+    }
+
+    /**
+     * Whether two option labels identify the same row. Terminal reflow can truncate
+     * a label, so one being a prefix of the other still matches.
+     */
+    private static boolean displayMatches(String a, String b) {
+        if (a == null || b == null) return Objects.equals(a, b);
+        if (a.equals(b)) return true;
+        if (Math.min(a.length(), b.length()) < 6) return false;
+        if (a.startsWith(b)) return prefixNotSibling(a, b);
+        if (b.startsWith(a)) return prefixNotSibling(b, a);
+        return false;
+    }
+
+    /** A truncation prefix is not followed by '.' (which would be a sibling "5" vs "5.5" name). */
+    private static boolean prefixNotSibling(String full, String prefix) {
+        return full.charAt(prefix.length()) != '.';
     }
 
     /**
@@ -4557,6 +5142,67 @@ public class ClaudeSessionController {
         return connector != null;
     }
 
+    /** Tells the user a menu selection could not be completed instead of failing silently. */
+    private void notifyMenuSelectionFailed() {
+        if (java.awt.GraphicsEnvironment.isHeadless()) return;
+        try {
+            org.openide.awt.StatusDisplayer.getDefault().setStatusText(
+                    "Claude Code: the menu item could not be selected; please try again.");
+        } catch (RuntimeException ex) {
+            LOG.fine("menu selection status notification failed: " + ex.getMessage());
+        }
+    }
+
+    /** Whether at least two options of {@code menu} look like the parsed model names. */
+    private static boolean menuOptionsLookLikeModels(ChoiceMenuModel menu,
+                                                     List<String> parsedModels) {
+        int hits = 0;
+        for (ChoiceMenuModel.Option option : menu.options()) {
+            String display = option.display();
+            if (display == null) continue;
+            boolean hit = MODEL_MENU_OPTION_PAT.matcher(display).find();
+            if (!hit) {
+                for (String model : parsedModels) {
+                    if (model != null && !model.isBlank()
+                            && displayContainsModelName(display, model)) {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if (hit && ++hits >= 2) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Closes the menu still visible in the TUI when an enumeration is aborted,
+     * applying the same picker bookkeeping as {@link #cancelPrompt()}.
+     */
+    private void cancelMenuOnAbort(PtyTtyConnector target) throws IOException {
+        synchronized (terminalInputLine) {
+            ChoiceMenuModel menu = openChoiceMenu();
+            boolean pendingPicker = menu == null && pickerSwitchPending;
+            if (isConversationPicker(menu) || pendingPicker) {
+                restorePickerSwitch();
+            }
+            if (menu != null || pendingPicker) {
+                discardPickerSearchText();
+            }
+        }
+        sendCancelToPty(new byte[]{0x1b}, target);
+    }
+
+    private void notifyPtyBusy() {
+        if (java.awt.GraphicsEnvironment.isHeadless()) return;
+        try {
+            org.openide.awt.StatusDisplayer.getDefault().setStatusText(
+                    "Claude Code is busy with another action; please try again.");
+        } catch (RuntimeException ex) {
+            LOG.fine("busy status notification failed: " + ex.getMessage());
+        }
+    }
+
     /** Package-private for testing: sends one Shift+Tab (ESC [ Z) to the PTY. */
     void sendOneShiftTab() throws IOException {
         writePty(new byte[]{0x1b, '[', 'Z'});
@@ -4577,53 +5223,118 @@ public class ClaudeSessionController {
     public void switchModel(int index) {
         if (connector == null) return;
         if (model.getLifecycle() != SessionLifecycle.READY) return;
-
+        if (model.getActiveChoiceMenu() != null && !answerNavigationInProgress) {
+            LOG.warning("model switch ignored: a choice menu is open");
+            notifyPtyBusy();
+            return;
+        }
+        if (modelDiscoveryInProgress) {
+            LOG.warning("model switch ignored: another model operation is in progress");
+            notifyPtyBusy();
+            return;
+        }
+        if (guiPromptSendInProgress) {
+            LOG.warning("model switch ignored: a GUI prompt send is in progress");
+            notifyPtyBusy();
+            return;
+        }
+        if (menuEnumerationInProgress) {
+            LOG.warning("model switch ignored: menu enumeration is in progress");
+            notifyPtyBusy();
+            return;
+        }
+        if (!answerNavigationInProgress) menuAbortRequested = false;
         modelDiscoveryInProgress = true;
         if (index >= standardModelCount && !customModelIds.isEmpty()) {
             // Custom model: switch via /model <id>\r
             String customId = customModelIds.get(index - standardModelCount);
+            long customGeneration = currentProcessGeneration();
+            PtyTtyConnector customTarget = ptyConnectorFor(customGeneration);
             Thread t = new Thread(() -> {
                 try {
-                    writePtySubmittingLine("/model " + customId + "\r");
-                    Thread.sleep(500);
-                } catch (IOException | InterruptedException ex) {
-                    LOG.warning("model switch failed: " + ex.getMessage());
-                } finally {
-                    try { Thread.sleep(600); } catch (InterruptedException ignored) {}
-                    SwingUtilities.invokeLater(() -> modelDiscoveryInProgress = false);
-                }
-            }, "claude-model-switch");
-            t.setDaemon(true);
-            t.start();
-        } else {
-            // Standard model: open /model menu and send 1-based digit
-            Thread t = new Thread(() -> {
-                try {
-                    openModelMenu();
-                    if (index < 9) {
-                        writePty(String.valueOf(index + 1));
-                    } else {
-                        // Items 10+ cannot be typed: move the cursor onto the item, then Enter.
-                        int cursor = waitForModelMenuCursor();
-                        if (cursor > 0) {
-                            int delta = index + 1 - cursor;
-                            byte[] arrow = delta < 0 ? PTY_ARROW_UP : PTY_ARROW_DOWN;
-                            for (int i = 0; i < Math.abs(delta); i++) {
-                                writePty(arrow);
-                                Thread.sleep(80);
-                            }
-                            writePty("\r");
-                        } else {
-                            LOG.warning("model switch: /model menu not visible, cannot select item " + (index + 1));
-                            writePty(PTY_ESC);
-                        }
+                    awaitMenuOperationsForModelChange(customGeneration);
+                    if (model.getActiveChoiceMenu() != null) {
+                        LOG.warning("model switch aborted: a choice menu is open");
+                        notifyPtyBusy();
+                        return;
+                    }
+                    if (isProcessGenerationCurrent(customGeneration)) {
+                        writePtySubmittingLine("/model " + customId + "\r", customTarget);
                     }
                     Thread.sleep(500);
                 } catch (IOException | InterruptedException ex) {
                     LOG.warning("model switch failed: " + ex.getMessage());
                 } finally {
                     try { Thread.sleep(600); } catch (InterruptedException ignored) {}
-                    SwingUtilities.invokeLater(() -> modelDiscoveryInProgress = false);
+                    if (isProcessGenerationCurrent(customGeneration)) {
+                        SwingUtilities.invokeLater(() -> {
+                            if (isProcessGenerationCurrent(customGeneration)) {
+                                modelDiscoveryInProgress = false;
+                            }
+                        });
+                    }
+                }
+            }, "claude-model-switch");
+            t.setDaemon(true);
+            t.start();
+        } else {
+            // Standard model: open /model menu and send its 1-based menu item number
+            int menuNumber = modelMenuNumber(index);
+            long switchGeneration = currentProcessGeneration();
+            PtyTtyConnector target = ptyConnectorFor(switchGeneration);
+            Thread t = new Thread(() -> {
+                try {
+                    awaitMenuOperationsForModelChange(switchGeneration);
+                    if (model.getActiveChoiceMenu() != null) {
+                        LOG.warning("model switch aborted: a choice menu is open");
+                        notifyPtyBusy();
+                        return;
+                    }
+                    if (!isProcessGenerationCurrent(switchGeneration)) return;
+                    openModelMenu(target);
+                    if (menuNumber < 10) {
+                        Optional<ChoiceMenuModel> menu = waitForMenu();
+                        if (menu.isPresent() && isModelMenu(menu.get())) {
+                            ChoiceMenuModel.Option targetOption =
+                                    findOption(menu.get(), menuNumber);
+                            if (targetOption != null) {
+                                if (!optionDisplayMatchesModel(targetOption.display(), index)) {
+                                    LOG.warning("model switch: /model menu item " + menuNumber
+                                            + " no longer matches the selected model");
+                                    if (isModelMenuOnScreen()) writePty(PTY_ESC, target);
+                                    notifyMenuSelectionFailed();
+                                } else {
+                                    writePty(String.valueOf(menuNumber), target);
+                                }
+                            } else {
+                                // The scrolled window does not show the target row; move to it
+                                // with verified arrows instead of typing an unverified digit.
+                                commitModelMenuRow(menuNumber, index, target);
+                            }
+                        } else {
+                            LOG.warning("model switch: /model menu not visible, cannot select item "
+                                    + menuNumber);
+                            // A slow first render may have finished after the wait; close
+                            // the menu rather than leave it open for the poll to enumerate.
+                            if (isModelMenuOnScreen()) writePty(PTY_ESC, target);
+                            notifyMenuSelectionFailed();
+                        }
+                    } else {
+                        // Items 10+ cannot be typed: move the cursor onto the item, then Enter.
+                        commitModelMenuRow(menuNumber, index, target);
+                    }
+                    Thread.sleep(500);
+                } catch (IOException | InterruptedException ex) {
+                    LOG.warning("model switch failed: " + ex.getMessage());
+                } finally {
+                    try { Thread.sleep(600); } catch (InterruptedException ignored) {}
+                    if (isProcessGenerationCurrent(switchGeneration)) {
+                        SwingUtilities.invokeLater(() -> {
+                            if (isProcessGenerationCurrent(switchGeneration)) {
+                                modelDiscoveryInProgress = false;
+                            }
+                        });
+                    }
                 }
             }, "claude-model-switch");
             t.setDaemon(true);
@@ -4631,18 +5342,65 @@ public class ClaudeSessionController {
         }
     }
 
+    private void commitModelMenuRow(int menuNumber, int index, PtyTtyConnector target)
+            throws IOException, InterruptedException {
+        boolean moved = moveMenuCursorTo(menuNumber, 0, false, null, true,
+                target, "model switch");
+        if (moved && isTargetModelRowOnScreen(menuNumber, index)) {
+            writePty("\r", target);
+        } else {
+            if (moved) {
+                LOG.warning("model switch: /model menu item " + menuNumber
+                        + " no longer matches the selected model");
+            }
+            if (isModelMenuOnScreen()) writePty(PTY_ESC, target);
+            notifyMenuSelectionFailed();
+        }
+    }
+
+    /**
+     * Returns the 1-based {@code /model} menu item number for the standard model at
+     * {@code index}. Falls back to {@code index + 1} when discovery did not record
+     * menu numbers (or for out-of-range test setups).
+     */
+    int modelMenuNumber(int index) {
+        List<Integer> numbers = standardModelNumbers;
+        if (index >= 0 && index < numbers.size()) {
+            return numbers.get(index);
+        }
+        return index + 1;
+    }
+
     // -------------------------------------------------------------------------
     // Model discovery
     // -------------------------------------------------------------------------
 
-    /** Waits (up to ~3 s) for the {@code /model} menu and returns the number under the cursor, or 0. */
-    private int waitForModelMenuCursor() throws InterruptedException {
-        for (int i = 0; i < 20; i++) {
-            Optional<ChoiceMenuModel> m = screenContentDetector.detectChoiceMenu(screenLines.get());
-            if (m.isPresent() && m.get().cursorNumber() > 0) return m.get().cursorNumber();
-            Thread.sleep(150);
+    /** Whether any screen line is a numbered menu option (e.g. {@code ❯ 3. Opus 5}). */
+    static boolean looksLikeNumberedMenu(List<String> lines) {
+        if (lines == null) return false;
+        for (String line : lines) {
+            if (line != null && line.trim().matches("^[❯▶>↑↓]?\\s*\\d+\\.\\s+\\S.*")) {
+                return true;
+            }
         }
-        return 0;
+        return false;
+    }
+
+    /** Waits (up to ~3 s) for a numbered menu and returns it, or empty if none appears. */
+    private Optional<ChoiceMenuModel> waitForMenu() throws InterruptedException {
+        return waitForMenu(System.nanoTime() + 3_000_000_000L);
+    }
+
+    private Optional<ChoiceMenuModel> waitForMenu(long deadlineNanos) throws InterruptedException {
+        for (int i = 0; i < 20 && System.nanoTime() < deadlineNanos; i++) {
+            Optional<ChoiceMenuModel> m =
+                    screenContentDetector.detectChoiceMenu(screenLines.get());
+            if (m.isPresent() && m.get().cursorNumber() > 0) return m;
+            long remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L;
+            if (remainingMs <= 0) break;
+            Thread.sleep(Math.min(150L, remainingMs));
+        }
+        return Optional.empty();
     }
 
     /**
@@ -4656,21 +5414,48 @@ public class ClaudeSessionController {
      */
     void discoverModels() {
         if (connector == null || modelComboPopulated || modelDiscoveryInProgress) return;
+        if (model.getActiveChoiceMenu() != null) return;
+        if (guiPromptSendInProgress || answerNavigationInProgress
+                || menuEnumerationInProgress) return;
         if (modelDiscoveryAttempts >= MAX_MODEL_DISCOVERY_ATTEMPTS) return;
         modelComboPopulated = true;
         modelDiscoveryInProgress = true;
         modelDiscoveryAttempts++;
         model.setLifecycle(SessionLifecycle.WORKING);
+        menuAbortRequested = false;
 
+        long discoveryGeneration = currentProcessGeneration();
+        PtyTtyConnector enumerationTarget = ptyConnectorFor(discoveryGeneration);
         Thread t = new Thread(() -> {
             try {
-                openModelMenu();
+                awaitMenuOperationsForModelChange(discoveryGeneration);
+                if (!isProcessGenerationCurrent(discoveryGeneration)) return;
+                Optional<ChoiceMenuModel> preexisting =
+                        screenContentDetector.detectChoiceMenu(screenLines.get());
+                if (preexisting.isPresent() && !isModelMenu(preexisting.get())) {
+                    LOG.fine("[discoverModels] a foreign menu is already visible, skipping /model injection");
+                    if (isProcessGenerationCurrent(discoveryGeneration)
+                            && discoveryForeignRejections < 3) {
+                        discoveryForeignRejections++;
+                        if (modelDiscoveryAttempts > 0) modelDiscoveryAttempts--;
+                        SwingUtilities.invokeLater(() -> {
+                            if (isProcessGenerationCurrent(discoveryGeneration)) {
+                                modelComboPopulated = false;
+                            }
+                        });
+                    }
+                    return;
+                }
+                if (preexisting.isEmpty()) {
+                    openModelMenu(enumerationTarget);
+                }
 
                 // Poll the screen until the model selection menu appears.
                 // openModelMenu() types /model + Enter, but Claude CLI needs
                 // time to render the numbered menu.  Poll up to ~5 s.
                 List<String> lines = null;
                 Optional<ChoiceMenuModel> menuOpt = Optional.empty();
+                int parserFoundPoll = -1;
                 for (int poll = 0; poll < 16; poll++) {
                     Thread.sleep(300);
                     lines = screenLines.get();
@@ -4685,12 +5470,23 @@ public class ClaudeSessionController {
                         LOG.fine(sb.toString());
                     }
                     menuOpt = screenContentDetector.detectChoiceMenu(lines);
-                    if (menuOpt.isPresent() && !menuOpt.get().options().isEmpty()) {
+                    if (menuOpt.isPresent() && !menuOpt.get().options().isEmpty()
+                            && isModelMenu(menuOpt.get())) {
                         LOG.fine("[discoverModels] detectChoiceMenu found menu on poll " + (poll + 1));
                         break;
                     }
                     ModelMenuParser.ModelDiscovery probe = new ModelMenuParser().parse(lines);
                     if (!probe.models().isEmpty()) {
+                        if (parserFoundPoll < 0) parserFoundPoll = poll;
+                        // The parser may recognise a numbered menu before ScreenContentDetector
+                        // does (e.g. one frame during rendering). Give the detector a few more
+                        // polls so a scrolling menu still reaches the enumerator instead of
+                        // being parsed from its visible window only.
+                        if (looksLikeNumberedMenu(lines) && poll - parserFoundPoll < 3) {
+                            LOG.fine("[discoverModels] ModelMenuParser found models on poll "
+                                    + (poll + 1) + ", waiting for choice menu detection");
+                            continue;
+                        }
                         LOG.fine("[discoverModels] ModelMenuParser found models on poll " + (poll + 1));
                         break;
                     }
@@ -4698,16 +5494,38 @@ public class ClaudeSessionController {
                     // absorbed as a newline — retry: BackSpace to remove the blank line, then CR.
                     if (poll < 12 && isModelCommandPendingWithBlankLine(lines)) {
                         LOG.fine("[discoverModels] /model pending with blank line on poll " + (poll + 1) + ", retrying CR");
-                        writePty(PTY_BACKSPACE);
+                        writePty(PTY_BACKSPACE, enumerationTarget);
                         Thread.sleep(200);
-                        writePty("\r");
+                        writePty("\r", enumerationTarget);
                     }
+                }
+
+                // A detected menu that is not the /model menu must not be enumerated,
+                // dismissed with ESC, or parsed as model entries — unless the parser
+                // already recognised the visible rows as model entries.
+                boolean rejectedForeignMenu =
+                        menuOpt.isPresent() && !isModelMenu(menuOpt.get());
+                if (rejectedForeignMenu) {
+                    ModelMenuParser.ModelDiscovery probe =
+                            new ModelMenuParser().parse(lines);
+                    if (probe.models().size() >= 2
+                            && menuOptionsLookLikeModels(menuOpt.get(), probe.models())) {
+                        LOG.fine("[discoverModels] parser recognised model rows under an unusual header");
+                        rejectedForeignMenu = false;
+                    }
+                }
+                if (rejectedForeignMenu) {
+                    LOG.fine("[discoverModels] ignoring foreign menu: "
+                            + menuOpt.get().text());
+                    menuOpt = Optional.empty();
+                    lines = List.of();
                 }
 
                 // A long menu shows only a window of the models: walk the cursor through the
                 // whole list (and back) so the combo gets every model, not just the visible ones.
                 if (menuOpt.isPresent() && menuOpt.get().scrollable()) {
-                    ChoiceMenuModel full = newMenuEnumerator().enumerate(menuOpt.get());
+                    ChoiceMenuModel full = newMenuEnumerator(enumerationTarget)
+                            .enumerate(menuOpt.get());
                     menuOpt = Optional.of(full);
                     lines = MenuEnumerator.toScreenLines(full);
                 }
@@ -4724,6 +5542,7 @@ public class ClaudeSessionController {
                 }
 
                 List<String> models;
+                List<Integer> menuNumbers;
                 int selIdx;
                 // Always prefer ModelMenuParser — it is fixture-tested and handles all known
                 // formats including 1M-context variants. The ChoiceMenuModel path is kept as
@@ -4732,14 +5551,17 @@ public class ClaudeSessionController {
                 if (!discovery.models().isEmpty()) {
                     models = discovery.models();
                     selIdx = discovery.currentIndex();
+                    menuNumbers = discovery.menuNumbers();
                 } else if (menuOpt.isPresent() && !menuOpt.get().options().isEmpty()) {
                     List<ChoiceMenuModel.Option> opts = menuOpt.get().options();
                     Pattern descPat = Pattern.compile("(?:\u2714\\s+|\\s{2,})(.+?)(?:\\s*[·\u00b7].*)?$");
                     Pattern currentlyPat = Pattern.compile("\\(currently\\s+([^)]+?)\\s*\\)");
                     models = new ArrayList<>();
+                    menuNumbers = new ArrayList<>();
                     selIdx = -1;
                     for (int i = 0; i < opts.size(); i++) {
                         String display = opts.get(i).display();
+                        if (ModelMenuParser.isSkippedOptionDisplay(display)) continue;
                         Matcher dm = descPat.matcher(display);
                         String modelId;
                         if (dm.find()) {
@@ -4749,16 +5571,37 @@ public class ClaudeSessionController {
                         } else {
                             modelId = display.strip();
                         }
-                        if (modelId.isEmpty()) modelId = display.strip();
+                        modelId = modelId.replaceFirst("\\s*\u2714\\s*$", "").trim();
+                        if (modelId.isEmpty()) {
+                            modelId = display.replaceFirst("\\s*\u2714\\s*$", "").trim();
+                        }
                         models.add(modelId);
-                        if (display.contains("\u2714")) selIdx = i;
+                        int number;
+                        try {
+                            number = Integer.parseInt(opts.get(i).response());
+                        } catch (NumberFormatException e) {
+                            number = i + 1;
+                        }
+                        menuNumbers.add(number);
+                        if (display.contains("\u2714")) selIdx = models.size() - 1;
                     }
                 } else {
                     models = List.of();
+                    menuNumbers = List.of();
                     selIdx = -1;
                 }
 
-                writePty(new byte[]{0x1b});  // Esc — dismiss model menu
+                if (!rejectedForeignMenu) {
+                    writePty(new byte[]{0x1b}, enumerationTarget);  // Esc — dismiss model menu
+                } else if (models.isEmpty()) {
+                    // Let a limited number of later polls retry discovery once the
+                    // foreign prompt is gone, without injecting /model repeatedly.
+                    if (isProcessGenerationCurrent(discoveryGeneration)
+                            && discoveryForeignRejections < 3) {
+                        discoveryForeignRejections++;
+                        modelDiscoveryAttempts = Math.max(0, modelDiscoveryAttempts - 1);
+                    }
+                }
 
                 // If a menu entry contains "(currently" but is incomplete (truncated at terminal
                 // width), replace it with the model name extracted from the hint line above.
@@ -4770,7 +5613,9 @@ public class ClaudeSessionController {
                     }
                 }
 
+                if (!isProcessGenerationCurrent(discoveryGeneration)) return;
                 standardModelCount = models.size();
+                standardModelNumbers = menuNumbers;
                 if (!customModelIds.isEmpty()) {
                     models = new ArrayList<>(models);
                     models.addAll(customModelIds);
@@ -4781,26 +5626,40 @@ public class ClaudeSessionController {
                 if (!finalModels.isEmpty()) {
                     model.setModelList(finalModels, finalSelIdx);
                 } else {
-                    SwingUtilities.invokeLater(() -> modelComboPopulated = false);
+                    SwingUtilities.invokeLater(() -> {
+                        if (isProcessGenerationCurrent(discoveryGeneration)) {
+                            modelComboPopulated = false;
+                        }
+                    });
                 }
             } catch (IOException | InterruptedException ex) {
                 LOG.warning("discoverModels failed: " + ex.getMessage());
-                SwingUtilities.invokeLater(() -> modelComboPopulated = false);
-            } finally {
-                // Wait for Claude CLI to finish its normal redraw after Esc,
-                // then send a single SIGWINCH to force a complete TUI redraw
-                // (the Esc-dismiss redraw often leaves stale /model fragments).
-                // Finally wait for the resize-triggered redraw to complete
-                // before transitioning to READY — setting READY too early
-                // causes pollScreenState to see mid-redraw garbage → WORKING,
-                // and the session gets stuck.
-                try { Thread.sleep(600); } catch (InterruptedException ignored) {}
-                forceTerminalRedraw();
-                try { Thread.sleep(400); } catch (InterruptedException ignored) {}
                 SwingUtilities.invokeLater(() -> {
-                    modelDiscoveryInProgress = false;
-                    onClaudeIdle();
+                    if (isProcessGenerationCurrent(discoveryGeneration)) {
+                        modelComboPopulated = false;
+                    }
                 });
+            } finally {
+                if (isProcessGenerationCurrent(discoveryGeneration)) {
+                    // Wait for Claude CLI to finish its normal redraw after Esc,
+                    // then send a single SIGWINCH to force a complete TUI redraw
+                    // (the Esc-dismiss redraw often leaves stale /model fragments).
+                    // Finally wait for the resize-triggered redraw to complete
+                    // before transitioning to READY — setting READY too early
+                    // causes pollScreenState to see mid-redraw garbage → WORKING,
+                    // and the session gets stuck.
+                    try { Thread.sleep(600); } catch (InterruptedException ignored) {}
+                    if (isProcessGenerationCurrent(discoveryGeneration)) {
+                        forceTerminalRedraw();
+                    }
+                    try { Thread.sleep(400); } catch (InterruptedException ignored) {}
+                    SwingUtilities.invokeLater(() -> {
+                        if (isProcessGenerationCurrent(discoveryGeneration)) {
+                            modelDiscoveryInProgress = false;
+                            onClaudeIdle();
+                        }
+                    });
+                }
             }
         }, "claude-model-discovery");
         t.setDaemon(true);
@@ -4853,6 +5712,7 @@ public class ClaudeSessionController {
         // to a busy Claude, time out, and leave the session permanently stuck in WORKING.
         if (model.getLifecycle() == SessionLifecycle.READY
                 && !modelComboPopulated && !modelDiscoveryInProgress
+                && !answerNavigationInProgress && !guiPromptSendInProgress
                 && model.getActiveChoiceMenu() == null
                 && screenContentDetector.detectChoiceMenu(lines).isEmpty()
                 && screenContentDetector.detectSessionState(lines) != ScreenContentDetector.DetectedSessionState.WORKING) {
@@ -4864,7 +5724,8 @@ public class ClaudeSessionController {
         // (e.g. thinking spinner keeps PTY active and prevents the 400 ms silence).
         // Also clear stale menu when it disappears from screen — flushPendingPrompt
         // may never fire if the spinner continuously restarts promptFlushTimer.
-        if (!modelDiscoveryInProgress && !menuEnumerationInProgress) {
+        if (!modelDiscoveryInProgress && !menuEnumerationInProgress
+                && !answerNavigationInProgress) {
             Optional<ChoiceMenuModel> menuOpt = screenContentDetector.detectChoiceMenu(lines);
             if (menuOpt.isPresent()) {
                 applyDetectedChoiceMenu(menuOpt.get(), "[pollScreenState] ");
@@ -4955,8 +5816,17 @@ public class ClaudeSessionController {
         modelComboPopulated = false;
         modelDiscoveryInProgress = false;
         modelDiscoveryAttempts = 0;
+        discoveryForeignRejections = 0;
         customModelIds = List.of();
         standardModelCount = 0;
+        standardModelNumbers = List.of();
+        lastDiscardedEnumeration = null;
+        lastDiscardedEnumerationAt = 0L;
+        answerNavigationInProgress = false;
+        verifiedMenuNavigationInProgress = false;
+        menuEnumerationInProgress = false;
+        menuAbortRequested = false;
+        resetGuiPromptSendState();
         synchronized (recentPtyLines) { recentPtyLines.clear(); }
         processStartedAt = 0;
         firstOutputReceived = false;
@@ -5004,7 +5874,8 @@ public class ClaudeSessionController {
      */
     void flushPendingPrompt() {
         LOG.fine("[flushPendingPrompt] enter, modelDiscoveryInProgress=" + modelDiscoveryInProgress);
-        if (modelDiscoveryInProgress || menuEnumerationInProgress) return;
+        if (modelDiscoveryInProgress || menuEnumerationInProgress
+                || answerNavigationInProgress) return;
 
         Optional<ChoiceMenuModel> req = Optional.empty();
         List<String> lines = screenLines.get();
@@ -5166,25 +6037,78 @@ public class ClaudeSessionController {
      * which walks the PTY cursor through the whole list and back; the poll timers are
      * suppressed meanwhile, and the panel is shown only once the full list is known.
      */
-    private void showChoiceMenu(ChoiceMenuModel menu) {
+    void showChoiceMenu(ChoiceMenuModel menu) {
         if (!menu.scrollable() || connector == null || menuEnumerationInProgress) {
             model.setActiveChoiceMenu(menu);
             return;
         }
+        ChoiceMenuModel discarded = lastDiscardedEnumeration;
+        if (discarded != null
+                && System.currentTimeMillis() - lastDiscardedEnumerationAt
+                        < ENUMERATION_DISCARD_REUSE_MS
+                && isWindowOfMenu(menu, discarded)) {
+            // The walk just ran and its result could not be verified; showing the detected
+            // window avoids re-walking the menu in an endless arrow-spamming loop.
+            LOG.fine("[showChoiceMenu] recent enumeration was not verifiable, showing detected window");
+            model.setActiveChoiceMenu(menu);
+            return;
+        }
         menuEnumerationInProgress = true;
+        menuAbortRequested = false;
+        long enumerationGeneration = currentProcessGeneration();
+        PtyTtyConnector enumerationTarget = ptyConnectorFor(enumerationGeneration);
         Thread t = new Thread(() -> {
             ChoiceMenuModel full = menu;
+            boolean stillVisible = false;
+            boolean aborted = false;
             try {
-                full = newMenuEnumerator().enumerate(menu);
+                full = newMenuEnumerator(enumerationTarget).enumerate(menu);
+                if (menuAbortRequested) {
+                    aborted = true;
+                    cancelMenuOnAbort(enumerationTarget);
+                    stillVisible = false;
+                } else {
+                    stillVisible = isMenuOnScreenWithRetries(full);
+                    if (menuAbortRequested) {
+                        aborted = true;
+                        cancelMenuOnAbort(enumerationTarget);
+                        stillVisible = false;
+                    }
+                }
             } catch (IOException ex) {
                 LOG.warning("menu enumeration failed: " + ex.getMessage());
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
             } finally {
                 final ChoiceMenuModel result = full;
+                final boolean visible = stillVisible;
+                final boolean abortedFinal = aborted;
                 SwingUtilities.invokeLater(() -> {
+                    if (!isProcessGenerationCurrent(enumerationGeneration)) return;
+                    if (abortedFinal) {
+                        lastDiscardedEnumeration = null;
+                        menuAbortRequested = false;
+                    } else if (menuAbortRequested) {
+                        lastDiscardedEnumeration = null;
+                        menuAbortRequested = false;
+                        try {
+                            cancelMenuOnAbort(enumerationTarget);
+                        } catch (IOException ex) {
+                            LOG.fine("[showChoiceMenu] abort ESC failed: " + ex.getMessage());
+                        }
+                    } else if (model.getActiveChoiceMenu() == null) {
+                        if (visible) {
+                            lastDiscardedEnumeration = null;
+                            model.setActiveChoiceMenu(result);
+                        } else {
+                            lastDiscardedEnumeration = result;
+                            lastDiscardedEnumerationAt = System.currentTimeMillis();
+                            LOG.fine("[showChoiceMenu] menu no longer on screen, discarding enumerated result");
+                        }
+                    } else {
+                        lastDiscardedEnumeration = null;
+                    }
                     menuEnumerationInProgress = false;
-                    if (model.getActiveChoiceMenu() == null) model.setActiveChoiceMenu(result);
                 });
             }
         }, "claude-menu-enumeration");
@@ -5192,11 +6116,67 @@ public class ClaudeSessionController {
         t.start();
     }
 
-    private MenuEnumerator newMenuEnumerator() {
-        return new MenuEnumerator(screenContentDetector, screenLines, new MenuEnumerator.Keys() {
-            @Override public void down() throws IOException { writePty(PTY_ARROW_DOWN); }
-            @Override public void up() throws IOException { writePty(PTY_ARROW_UP); }
-        }, Thread::sleep, MENU_ENUMERATION_SETTLE_MS);
+    /** Whether {@code expected}'s prompt is still the choice menu shown on screen. */
+    boolean isMenuOnScreen(ChoiceMenuModel expected) {
+        Optional<ChoiceMenuModel> current =
+                screenContentDetector.detectChoiceMenu(screenLines.get());
+        return current.isPresent() && isSameVisibleMenu(expected, current.get());
+    }
+
+    /**
+     * Whether {@code current} shows {@code expected}'s menu. The question text must
+     * match, or at least one of the two must be a scroll indicator; in all cases every
+     * visible option must belong to {@code expected}.
+     */
+    private static boolean isSameVisibleMenu(ChoiceMenuModel expected, ChoiceMenuModel current) {
+        if (!menuTextsCompatible(expected.text(), current.text())) return false;
+        return optionsAreWindow(current.options(), expected.options());
+    }
+
+    /** Whether {@code window} is the same menu as {@code full} for discard-reuse checks. */
+    private static boolean isWindowOfMenu(ChoiceMenuModel window, ChoiceMenuModel full) {
+        if (!menuTextsCompatible(window.text(), full.text())) return false;
+        return optionsAreWindow(window.options(), full.options());
+    }
+
+    private static boolean optionsAreWindow(List<ChoiceMenuModel.Option> visible,
+                                            List<ChoiceMenuModel.Option> all) {
+        if (visible.isEmpty()) return false;
+        for (ChoiceMenuModel.Option o : visible) {
+            boolean found = false;
+            for (ChoiceMenuModel.Option e : all) {
+                if (Objects.equals(e.response(), o.response())
+                        && displayMatches(e.display(), o.display())) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+        }
+        return true;
+    }
+
+    /** Like {@link #isMenuOnScreen}, tolerating a transient redraw frame with no menu. */
+    boolean isMenuOnScreenWithRetries(ChoiceMenuModel expected) throws InterruptedException {
+        for (int i = 0; i < MENU_SCREEN_CHECK_RETRIES; i++) {
+            if (isMenuOnScreen(expected)) return true;
+            if (i + 1 < MENU_SCREEN_CHECK_RETRIES) Thread.sleep(MENU_ARROW_SETTLE_MS);
+        }
+        return false;
+    }
+
+    private MenuEnumerator newMenuEnumerator(PtyTtyConnector target) {
+        // Enumeration and navigation deliberately read the raw widget screenLines,
+        // not the rolling recentPtyLines buffer: trusting that buffer could
+        // resurrect a populated menu after the widget blanked and inject arrow
+        // keys into a live input line. A truly blank frame ends the walk with
+        // the truthful partial result instead.
+        return new MenuEnumerator(screenContentDetector, screenLines,
+                new MenuEnumerator.Keys() {
+            @Override public void down() throws IOException { writePty(PTY_ARROW_DOWN, target); }
+            @Override public void up() throws IOException { writePty(PTY_ARROW_UP, target); }
+        }, Thread::sleep, MENU_ENUMERATION_SETTLE_MS, MenuEnumerator.MAX_ENUMERATION_MS,
+                () -> menuAbortRequested);
     }
 
     private void applyDetectedChoiceMenu(ChoiceMenuModel newMenu, String logTag) {
@@ -5237,13 +6217,12 @@ public class ClaudeSessionController {
         List<ChoiceMenuModel.Option> n = newMenu.options();
         List<ChoiceMenuModel.Option> c = current.options();
         if (n.size() >= c.size()) return false;
-        boolean sameText = newMenu.text().equals(current.text())
-                || (isScrollIndicator(newMenu.text()) && isScrollIndicator(current.text()));
-        if (!sameText) return false;
+        if (!menuTextsCompatible(newMenu.text(), current.text())) return false;
         for (ChoiceMenuModel.Option no : n) {
             boolean found = false;
             for (ChoiceMenuModel.Option co : c) {
-                if (no.display().equals(co.display()) && no.response().equals(co.response())) {
+                if (no.response().equals(co.response())
+                        && displayMatches(no.display(), co.display())) {
                     found = true;
                     break;
                 }
@@ -5253,12 +6232,27 @@ public class ClaudeSessionController {
         return true;
     }
 
+    /**
+     * Whether two question lines can belong to the same menu: equal text, or at
+     * least one is a scroll indicator (the header may disappear or change on reflow).
+     */
+    private static boolean menuTextsCompatible(String a, String b) {
+        if (Objects.equals(a, b) || isScrollIndicator(a) || isScrollIndicator(b)) return true;
+        if (a == null || b == null) return false;
+        String shorter = a.length() <= b.length() ? a : b;
+        String longer = a.length() <= b.length() ? b : a;
+        // Only a long header can be a reflow-truncated prefix of the other header.
+        return shorter.length() >= 12 && longer.startsWith(shorter)
+                && longer.charAt(shorter.length()) != '.';
+    }
+
     private static boolean isScrollIndicator(String text) {
-        return text.startsWith("\u2191") || text.startsWith("\u2193");
+        return text != null && (text.startsWith("\u2191") || text.startsWith("\u2193"));
     }
 
     private static boolean sameMenu(ChoiceMenuModel a, ChoiceMenuModel b) {
-        return a.text().equals(b.text()) && optionsEqual(a.options(), b.options());
+        return menuTextsCompatible(a.text(), b.text())
+                && optionsEqual(a.options(), b.options());
     }
 
     /**
@@ -5273,15 +6267,17 @@ public class ClaudeSessionController {
 
     private static boolean optionsEqual(List<ChoiceMenuModel.Option> a, List<ChoiceMenuModel.Option> b) {
         if (a.size() != b.size()) return false;
-        if (!a.isEmpty() && a.get(0).response().startsWith("ARROW:")) {
-            // Unnumbered menu: compare by display+response only
-            for (int i = 0; i < a.size(); i++) {
-                if (!a.get(i).display().equals(b.get(i).display())) return false;
-                if (!a.get(i).response().equals(b.get(i).response())) return false;
-            }
-            return true;
+        for (int i = 0; i < a.size(); i++) {
+            ChoiceMenuModel.Option x = a.get(i);
+            ChoiceMenuModel.Option y = b.get(i);
+            if (!Objects.equals(x.response(), y.response())) return false;
+            if (!displayMatches(x.display(), y.display())) return false;
+            if (x.response() != null && x.response().startsWith("ARROW:")) continue;
+            if (x.checked() != y.checked() || x.hasCheckbox() != y.hasCheckbox()
+                    || x.hasTextInput() != y.hasTextInput()) return false;
+            if (!Objects.equals(x.description(), y.description())) return false;
         }
-        return a.equals(b);
+        return true;
     }
 
     private static final java.util.regex.Pattern YN_LINE_PATTERN =
@@ -5374,15 +6370,15 @@ public class ClaudeSessionController {
      * type {@code /model}, wait, ESC to dismiss autocomplete (keeping the
      * command in the input), wait, then \r to execute.
      */
-    private void openModelMenu() throws IOException, InterruptedException {
-        writePty("/model");
+    private void openModelMenu(PtyTtyConnector target) throws IOException, InterruptedException {
+        writePty("/model", target);
         Thread.sleep(200);
-        writePty(PTY_ESC);
+        writePty(PTY_ESC, target);
         Thread.sleep(200);
         // The Enter submits whatever draft the TUI holds together with the
         // command (the write lands at its cursor), so the recorded draft is
         // consumed and must not prefix the next prompt as evidence.
-        writePtySubmittingLine("\r");
+        writePtySubmittingLine("\r", target);
         Thread.sleep(200);
     }
 
@@ -5397,9 +6393,13 @@ public class ClaudeSessionController {
      * @throws IOException if the write fails
      */
     private void writePtySubmittingLine(String text) throws IOException {
+        writePtySubmittingLine(text, connector);
+    }
+
+    private void writePtySubmittingLine(String text, PtyTtyConnector target) throws IOException {
         synchronized (terminalInputLine) {
             resetTerminalInputRecording(true);
-            writePty(text);
+            writePty(text, target);
         }
     }
 
@@ -5419,6 +6419,11 @@ public class ClaudeSessionController {
      * evidence instead of being dropped.
      */
     private void writePtyAnsweringMenu(byte[] bytes) throws IOException {
+        writePtyAnsweringMenu(bytes, connector);
+    }
+
+    /** Like {@link #writePtyAnsweringMenu(byte[])}, writing to the bound connector. */
+    private void writePtyAnsweringMenu(byte[] bytes, PtyTtyConnector target) throws IOException {
         boolean publishes = false;
         synchronized (terminalInputLine) {
             ChoiceMenuModel menu = openChoiceMenu();
@@ -5439,7 +6444,7 @@ public class ClaudeSessionController {
                 draftExact = !terminalHistoryRecall && !terminalCompletionEdited;
                 submittedAt = System.currentTimeMillis();
             }
-            writePty(bytes);
+            writePty(bytes, target);
             if (!enterOnAnsweredMenu) {
                 discardPickerSearchText();
             } else {
@@ -5497,12 +6502,21 @@ public class ClaudeSessionController {
         writePtyAnsweringMenu(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
+    /** @see #writePtyAnsweringMenu(byte[], PtyTtyConnector) */
+    private void writePtyAnsweringMenu(String text, PtyTtyConnector target) throws IOException {
+        writePtyAnsweringMenu(text.getBytes(java.nio.charset.StandardCharsets.UTF_8), target);
+    }
+
     /**
      * Sends {@code bytes} to the PTY and transitions the model to
      * {@link SessionLifecycle#READY}.
      */
     private void sendCancelToPty(byte[] bytes) throws IOException {
-        writePty(bytes);
+        sendCancelToPty(bytes, connector);
+    }
+
+    private void sendCancelToPty(byte[] bytes, PtyTtyConnector target) throws IOException {
+        writePty(bytes, target);
         onClaudeIdle();
     }
 

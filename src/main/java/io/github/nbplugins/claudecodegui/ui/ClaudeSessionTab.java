@@ -640,10 +640,15 @@ public class ClaudeSessionTab extends TopComponent
             boolean grabFocus = io.github.nbplugins.claudecodegui.settings.ClaudeCodePreferences.CHOICE_MENU_GRAB_FOCUS.equals(focusMode);
             choiceMenuPanel.show(menu, answer -> {
                 LOG.fine(sessionTag + "[PTY prompt answer] " + answer);
-                SwingUtilities.invokeLater(() -> switchSouthCard(CARD_PROMPT));
-                revalidate();
-                repaint();
-                controller.writePtyAnswer(answer);
+                boolean accepted = controller.writePtyAnswer(answer);
+                if (accepted) {
+                    SwingUtilities.invokeLater(() -> switchSouthCard(CARD_PROMPT));
+                    revalidate();
+                    repaint();
+                } else {
+                    ChoiceMenuModel active = model.getActiveChoiceMenu();
+                    SwingUtilities.invokeLater(() -> onChoiceMenuChanged(active));
+                }
             }, grabFocus);
             LOG.fine(sessionTag + "[onChoiceMenuChanged pre-switch] " + termScrollState());
             switchSouthCard(CARD_CHOICE);

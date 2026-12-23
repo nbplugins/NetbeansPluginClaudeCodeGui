@@ -1,0 +1,8 @@
+  7. Restart the IDE
+────────────────────────────────────────────────────────────────────────────────────
+  Select model
+  Switch between Claude models.
+  ↑ 7.  Haiku 4.5             Fastest for quick answers
+    8.  Opus 5.5               Best for everyday, complex tasks
+
+  Enter to set as default · s to use this session only · Esc to cancel

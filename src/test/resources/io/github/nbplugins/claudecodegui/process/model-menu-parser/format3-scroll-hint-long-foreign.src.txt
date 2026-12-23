@@ -1,0 +1,5 @@
+  5. Summarize the recent plugin changes in detail
+  ↑ 5.  Haiku 5.5             Fastest for quick answers
+    6.  Opus 5.5               Best for everyday, complex tasks
+
+  Enter to set as default · s to use this session only · Esc to cancel

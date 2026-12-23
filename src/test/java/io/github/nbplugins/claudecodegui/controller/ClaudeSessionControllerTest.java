@@ -78,6 +78,45 @@ class ClaudeSessionControllerTest {
         assertFalse(ClaudeSessionController.isShrunkViewOf(menu("Select model", "a", "x", "c"), full));
     }
 
+    /** Renders a numbered choice menu showing items {@code 1..lastItem} with the cursor at {@code cursor}. */
+    private static List<String> numberedMenuScreen(String question, int cursor, int lastItem) {
+        return numberedMenuScreen(question, cursor, lastItem, "Item ");
+    }
+
+    private static List<String> numberedMenuScreen(String question, int cursor, int lastItem,
+                                                   String labelPrefix) {
+        List<String> lines = new ArrayList<>();
+        lines.add("─".repeat(60));
+        lines.add("  " + question);
+        lines.add("");
+        for (int i = 1; i <= lastItem; i++) {
+            lines.add((i == cursor ? "  ❯ " : "    ") + i + ".  " + labelPrefix + i);
+        }
+        lines.add("");
+        lines.add("  Esc to cancel");
+        return lines;
+    }
+
+    /** Screen lines for a numbered model menu whose option labels identify it as /model. */
+    private static List<String> modelMenuScreen(String question, int cursor, int lastItem) {
+        return modelMenuWindowScreen(question, cursor, 1, lastItem);
+    }
+
+    private static List<String> modelMenuWindowScreen(String question, int cursor,
+                                                      int firstItem, int lastItem) {
+        List<String> lines = new ArrayList<>();
+        lines.add("─".repeat(60));
+        lines.add("  " + question);
+        lines.add("");
+        for (int i = firstItem; i <= lastItem; i++) {
+            lines.add((i == cursor ? "  ❯ " : "    ") + i + ".  Opus " + i
+                    + "          Description " + i);
+        }
+        lines.add("");
+        lines.add("  Esc to cancel");
+        return lines;
+    }
+
     /** Menu whose options are numbered from {@code first} (a scrolled window of a long list). */
     private static ChoiceMenuModel scrolled(String text, int first, String... displays) {
         List<ChoiceMenuModel.Option> opts = new java.util.ArrayList<>();
@@ -95,10 +134,21 @@ class ClaudeSessionControllerTest {
     }
 
     @Test
+    void isShrunkViewOf_truncatedLabelsAndIndicatorHeader_true() {
+        ChoiceMenuModel full = new ChoiceMenuModel("Switch between Claude models.", List.of(
+                new ChoiceMenuModel.Option("Sonnet 5.5 with a long wrapped description", "1"),
+                new ChoiceMenuModel.Option("Opus 5.5 with a long wrapped description", "2")), 0);
+        ChoiceMenuModel shrunk = new ChoiceMenuModel("\u2191 8.  Fable 5", List.of(
+                new ChoiceMenuModel.Option("Sonnet 5.5", "1")), 0);
+        assertTrue(ClaudeSessionController.isShrunkViewOf(shrunk, full));
+    }
+
+    @Test
     void isShrunkViewOf_scrolledWindowMismatchingOption_false() {
         ChoiceMenuModel full = scrolled("\u2191 8.  Fable 5", 9, "a", "b", "c", "d", "e");
         assertFalse(ClaudeSessionController.isShrunkViewOf(scrolled("\u2191 10. b", 11, "c", "x", "e"), full));
-        assertFalse(ClaudeSessionController.isShrunkViewOf(scrolled("Question", 11, "c", "d", "e"), full));
+        ChoiceMenuModel headerFull = scrolled("Switch between Claude models.", 9, "a", "b", "c", "d", "e");
+        assertFalse(ClaudeSessionController.isShrunkViewOf(scrolled("Question", 11, "c", "d", "e"), headerFull));
     }
 
     @Test
@@ -745,6 +795,2042 @@ class ClaudeSessionControllerTest {
         assertEquals("Opus 4.6",         result.get(1));
         assertEquals("openai/gpt-4o",    result.get(2));
         assertEquals("openai/gpt-4-turbo", result.get(3));
+    }
+
+    @Test
+    void modelMenuNumber_usesOriginalMenuNumber_forModelsAfterSkippedEntries() throws Exception {
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        ClaudeSessionController c = new ClaudeSessionController(m, Collections::emptyList);
+
+        java.lang.reflect.Field numbers =
+                ClaudeSessionController.class.getDeclaredField("standardModelNumbers");
+        numbers.setAccessible(true);
+        numbers.set(c, List.of(2, 3));
+
+        assertEquals(2, c.modelMenuNumber(0));
+        assertEquals(3, c.modelMenuNumber(1));
+        assertEquals(3, c.modelMenuNumber(2), "fallback when no menu number was recorded");
+    }
+
+    /**
+     * A disabled menu row is not selectable, so the cursor skips it and the number
+     * of arrow presses needed from the current item differs from
+     * {@code target - cursor}. Selection must follow the screen cursor and send Enter
+     * only once it is actually on the target item.
+     */
+    @Test
+    void twoDigitAnswerMovesCursorToTargetWhenDisabledRowsAreSkipped() throws Exception {
+        String question = "Pick an item";
+        int[] cursor = {1};
+        Set<Integer> disabled = Set.of(3, 4);
+        AtomicReference<List<String>> screen =
+                new AtomicReference<>(numberedMenuScreen(question, cursor[0], 12));
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        List<ChoiceMenuModel.Option> options = new ArrayList<>();
+        for (int i = 1; i <= 12; i++) {
+            options.add(new ChoiceMenuModel.Option("Item " + i, String.valueOf(i)));
+        }
+        m.setActiveChoiceMenu(new ChoiceMenuModel(question, options, 0, false, 1));
+
+        ClaudeSessionController c = new ClaudeSessionController(m, screen::get);
+        AtomicReference<Integer> submittedCursor = new AtomicReference<>();
+        CountDownLatch entered = new CountDownLatch(1);
+        c.simulatePtyWrite(bytes -> {
+            String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+            if ("\u001b[B".equals(text)) {
+                int next = cursor[0] + 1;
+                while (disabled.contains(next) && next < 12) next++;
+                if (next <= 12) cursor[0] = next;
+                screen.set(numberedMenuScreen(question, cursor[0], 12));
+            } else if ("\r".equals(text)) {
+                submittedCursor.set(cursor[0]);
+                entered.countDown();
+            }
+        });
+
+        c.writePtyAnswer("10");
+        assertTrue(entered.await(5, TimeUnit.SECONDS), "Enter must be sent");
+        assertEquals(10, submittedCursor.get(),
+                "cursor must land on item 10, not sail past it after skipping disabled rows");
+    }
+
+    @Test
+    void isMenuOnScreen_requiresTheSamePromptStillVisible() {
+        String question = "Pick an item";
+        AtomicReference<List<String>> screen =
+                new AtomicReference<>(numberedMenuScreen(question, 1, 3));
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        ClaudeSessionController c = new ClaudeSessionController(m, screen::get);
+        ChoiceMenuModel expected = new ChoiceMenuModel(question, List.of(
+                new ChoiceMenuModel.Option("Item 1", "1"),
+                new ChoiceMenuModel.Option("Item 2", "2"),
+                new ChoiceMenuModel.Option("Item 3", "3")), 0);
+
+        assertTrue(c.isMenuOnScreen(expected));
+        screen.set(numberedMenuScreen("Another prompt", 1, 3));
+        assertFalse(c.isMenuOnScreen(expected));
+        screen.set(Collections.emptyList());
+        assertFalse(c.isMenuOnScreen(expected));
+
+        ChoiceMenuModel indicator = new ChoiceMenuModel("↑ old", List.of(
+                new ChoiceMenuModel.Option("Item 1", "1"),
+                new ChoiceMenuModel.Option("Item 2", "2"),
+                new ChoiceMenuModel.Option("Item 3", "3")), 0);
+        screen.set(numberedMenuScreen("↑ new", 1, 3));
+        assertTrue(c.isMenuOnScreen(indicator),
+                "scroll-indicator question lines may change as the window scrolls");
+
+        ChoiceMenuModel wrongIndicator = new ChoiceMenuModel("↑ old", List.of(
+                new ChoiceMenuModel.Option("Other 1", "1")), 0);
+        assertFalse(c.isMenuOnScreen(wrongIndicator),
+                "different scrolling prompts must be told apart by their options");
+
+        ChoiceMenuModel realHeader = new ChoiceMenuModel("Switch between Claude models.", List.of(
+                new ChoiceMenuModel.Option("Item 1", "1"),
+                new ChoiceMenuModel.Option("Item 2", "2")), 0);
+        screen.set(numberedMenuScreen("↑ 8. Item 8", 1, 2));
+        assertTrue(c.isMenuOnScreen(realHeader),
+                "a mixed header/scroll-indicator rendering must match by visible options");
+
+        ChoiceMenuModel longerLabels = new ChoiceMenuModel(question, List.of(
+                new ChoiceMenuModel.Option("Item 1 with a long wrapped label", "1"),
+                new ChoiceMenuModel.Option("Item 2 with a long wrapped label", "2"),
+                new ChoiceMenuModel.Option("Item 3 with a long wrapped label", "3")), 0);
+        screen.set(numberedMenuScreen(question, 1, 3));
+        assertTrue(c.isMenuOnScreen(longerLabels),
+                "reflow-truncated labels must still match the panel menu");
+
+        String longQuestion = "Switch between Claude models. Your pick becomes the default";
+        ChoiceMenuModel longHeader = new ChoiceMenuModel(longQuestion, List.of(
+                new ChoiceMenuModel.Option("Item 1", "1"),
+                new ChoiceMenuModel.Option("Item 2", "2"),
+                new ChoiceMenuModel.Option("Item 3", "3")), 0);
+        screen.set(numberedMenuScreen("Switch between Claude models. Your", 1, 3));
+        assertTrue(c.isMenuOnScreen(longHeader),
+                "a long reflow-truncated non-indicator header must still match the panel menu");
+        screen.set(numberedMenuScreen("Pick", 1, 3));
+        assertFalse(c.isMenuOnScreen(longHeader),
+                "a short prefix header must not be treated as a truncated header");
+    }
+
+    @Test
+    void isMenuOnScreenWithRetries_toleratesTransientUndetectableFrame() throws Exception {
+        String question = "Pick an item";
+        int[] reads = {0};
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        ClaudeSessionController c = new ClaudeSessionController(m, () ->
+                reads[0]++ == 0
+                        ? Collections.emptyList()
+                        : numberedMenuScreen(question, 1, 3));
+        ChoiceMenuModel expected = new ChoiceMenuModel(question, List.of(
+                new ChoiceMenuModel.Option("Item 1", "1"),
+                new ChoiceMenuModel.Option("Item 2", "2"),
+                new ChoiceMenuModel.Option("Item 3", "3")), 0);
+
+        assertTrue(c.isMenuOnScreenWithRetries(expected));
+    }
+
+    @Test
+    void looksLikeNumberedMenu_detectsOptionLines() {
+        assertTrue(ClaudeSessionController.looksLikeNumberedMenu(List.of("  ❯ 3.  Opus 5")));
+        assertTrue(ClaudeSessionController.looksLikeNumberedMenu(List.of("    2. Sonnet 5.5")));
+        assertFalse(ClaudeSessionController.looksLikeNumberedMenu(List.of("  plain text")));
+        assertFalse(ClaudeSessionController.looksLikeNumberedMenu(Collections.emptyList()));
+    }
+
+    @Test
+    void twoDigitAnswerWaitsForSlowRedrawBeyondNormalBudget() throws Exception {
+        String question = "Pick an item";
+        int[] cursor = {9};
+        int[] readsUntilApply = {0};
+        boolean[] pending = {false};
+        AtomicReference<List<String>> screen =
+                new AtomicReference<>(numberedMenuScreen(question, cursor[0], 12));
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        List<ChoiceMenuModel.Option> options = new ArrayList<>();
+        for (int i = 1; i <= 12; i++) {
+            options.add(new ChoiceMenuModel.Option("Item " + i, String.valueOf(i)));
+        }
+        m.setActiveChoiceMenu(new ChoiceMenuModel(question, options, 0, false, cursor[0]));
+        ClaudeSessionController c = new ClaudeSessionController(m, () -> {
+            if (pending[0] && ++readsUntilApply[0] >= 13) {
+                pending[0] = false;
+                readsUntilApply[0] = 0;
+                cursor[0] = 10;
+                screen.set(numberedMenuScreen(question, cursor[0], 12));
+            }
+            return screen.get();
+        });
+        AtomicReference<Integer> submittedCursor = new AtomicReference<>();
+        CountDownLatch entered = new CountDownLatch(1);
+        c.simulatePtyWrite(bytes -> {
+            String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+            if ("\u001b[B".equals(text)) {
+                pending[0] = true;
+            } else if ("\r".equals(text)) {
+                submittedCursor.set(cursor[0]);
+                entered.countDown();
+            }
+        });
+
+        c.writePtyAnswer("10");
+        assertTrue(entered.await(6, TimeUnit.SECONDS), "Enter must be sent after the slow redraw");
+        assertEquals(10, submittedCursor.get(), "the late redraw must still move the cursor");
+    }
+
+    @Test
+    void twoDigitAnswerAbortsNavigationWhenCursorOscillatesAroundDisabledTarget() throws Exception {
+        String question = "Pick an item";
+        int[] cursor = {9};
+        AtomicReference<List<String>> screen =
+                new AtomicReference<>(numberedMenuScreen(question, cursor[0], 12));
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        List<ChoiceMenuModel.Option> options = new ArrayList<>();
+        for (int i = 1; i <= 12; i++) {
+            options.add(new ChoiceMenuModel.Option("Item " + i, String.valueOf(i)));
+        }
+        m.setActiveChoiceMenu(new ChoiceMenuModel(question, options, 0, false, cursor[0]));
+        ClaudeSessionController c = new ClaudeSessionController(m, screen::get);
+
+        int[] arrows = {0};
+        int[] escapes = {0};
+        AtomicReference<Boolean> enterSeen = new AtomicReference<>(false);
+        c.simulatePtyWrite(bytes -> {
+            String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+            if ("\u001b[B".equals(text)) {
+                arrows[0]++;
+                cursor[0] = cursor[0] + 1;
+                if (cursor[0] == 10) cursor[0] = 11;
+                screen.set(numberedMenuScreen(question, cursor[0], 12));
+            } else if ("\u001b[A".equals(text)) {
+                arrows[0]++;
+                cursor[0] = cursor[0] - 1;
+                if (cursor[0] == 10) cursor[0] = 9;
+                screen.set(numberedMenuScreen(question, cursor[0], 12));
+            } else if ("\u001b".equals(text)) {
+                escapes[0]++;
+            } else if ("\r".equals(text)) {
+                enterSeen.set(true);
+            }
+        });
+
+        c.writePtyAnswer("10");
+        long deadline = System.currentTimeMillis() + 5_000L;
+        while (m.getActiveChoiceMenu() != null && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20L);
+        }
+        assertNull(m.getActiveChoiceMenu(), "the answer worker must finish");
+        assertEquals(2, arrows[0], "navigation must stop when the cursor revisits a position");
+        assertEquals(1, escapes[0], "the still-open menu must be closed with ESC");
+        assertFalse(enterSeen.get(), "Enter must not submit an unreachable item");
+    }
+
+    @Test
+    void twoDigitAnswerToleratesTransientFrameAtInitialIdentityCheck() throws Exception {
+        String question = "Pick an item";
+        int[] cursor = {9};
+        int[] reads = {0};
+        // Read order before the first arrow: 0 = answerKeepsMenuOpen's detectCurrentMenu,
+        // 1 = the answer branch's detectCurrentMenu, 2 = isScreenBlank, 3 = the first
+        // waitForMenu identity read (the transient frame), 4 = the retried identity read.
+        List<ChoiceMenuModel.Option> options = new ArrayList<>();
+        for (int i = 1; i <= 12; i++) {
+            options.add(new ChoiceMenuModel.Option("Item " + i, String.valueOf(i)));
+        }
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        m.setActiveChoiceMenu(new ChoiceMenuModel(question, options, 0, false, cursor[0]));
+        ClaudeSessionController c = new ClaudeSessionController(m, () -> {
+            if (reads[0]++ == 3) {
+                return numberedMenuScreen("Transient prompt", cursor[0], 12);
+            }
+            return numberedMenuScreen(question, cursor[0], 12);
+        });
+        AtomicReference<Integer> submittedCursor = new AtomicReference<>();
+        CountDownLatch entered = new CountDownLatch(1);
+        c.simulatePtyWrite(bytes -> {
+            String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+            if ("\u001b[B".equals(text)) {
+                cursor[0] = 10;
+            } else if ("\r".equals(text)) {
+                submittedCursor.set(cursor[0]);
+                entered.countDown();
+            }
+        });
+
+        c.writePtyAnswer("10");
+        assertTrue(entered.await(5, TimeUnit.SECONDS),
+                "a transient frame during initial identity check must be tolerated");
+        assertEquals(10, submittedCursor.get());
+    }
+
+    @Test
+    void twoDigitAnswerAbortsAfterConsecutiveForeignHeaderFrames() throws Exception {
+        String question = "Pick an item";
+        int[] cursor = {9};
+        int[] foreignFrames = {0};
+        List<ChoiceMenuModel.Option> options = new ArrayList<>();
+        for (int i = 1; i <= 12; i++) {
+            options.add(new ChoiceMenuModel.Option("Item " + i, String.valueOf(i)));
+        }
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        m.setActiveChoiceMenu(new ChoiceMenuModel(question, options, 0, false, cursor[0]));
+        ClaudeSessionController c = new ClaudeSessionController(m, () -> {
+            if (foreignFrames[0] > 0) {
+                foreignFrames[0]--;
+                return numberedMenuScreen("Foreign prompt", cursor[0], 12);
+            }
+            return numberedMenuScreen(question, cursor[0], 12);
+        });
+        int[] arrows = {0};
+        int[] escapes = {0};
+        AtomicReference<Boolean> enterSeen = new AtomicReference<>(false);
+        c.simulatePtyWrite(bytes -> {
+            String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+            if ("\u001b[B".equals(text)) {
+                arrows[0]++;
+                cursor[0] = 10;
+                foreignFrames[0] = 3;
+            } else if ("\u001b".equals(text)) {
+                escapes[0]++;
+            } else if ("\r".equals(text)) {
+                enterSeen.set(true);
+            }
+        });
+
+        c.writePtyAnswer("10");
+        long deadline = System.currentTimeMillis() + 5_000L;
+        while (m.getActiveChoiceMenu() != null && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20L);
+        }
+        assertNull(m.getActiveChoiceMenu(), "the answer worker must finish");
+        assertEquals(1, arrows[0], "only the first press may be sent before the foreign frames");
+        assertEquals(1, escapes[0], "the restored original menu must be closed with ESC");
+        assertFalse(enterSeen.get(), "Enter must not commit an item after foreign frames");
+    }
+
+    @Test
+    void secondTwoDigitAnswerIsIgnoredWhileFirstIsNavigating() throws Exception {
+        String question = "Pick an item";
+        List<ChoiceMenuModel.Option> options = new ArrayList<>();
+        for (int i = 1; i <= 12; i++) {
+            options.add(new ChoiceMenuModel.Option("Item " + i, String.valueOf(i)));
+        }
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        m.setActiveChoiceMenu(new ChoiceMenuModel(question, options, 0, false, 9));
+        ClaudeSessionController c = new ClaudeSessionController(m, Collections::emptyList);
+
+        CountDownLatch arrowSeen = new CountDownLatch(1);
+        CountDownLatch releaseArrow = new CountDownLatch(1);
+        int[] arrows = {0};
+        int[] enters = {0};
+        int[] otherWrites = {0};
+        c.simulatePtyWrite(bytes -> {
+            String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+            if ("\u001b[B".equals(text)) {
+                arrows[0]++;
+                if (arrows[0] == 1) {
+                    arrowSeen.countDown();
+                    try {
+                        releaseArrow.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            } else if ("\r".equals(text)) {
+                enters[0]++;
+            } else {
+                otherWrites[0]++;
+            }
+        });
+
+        assertTrue(c.writePtyAnswer("10"), "first answer is accepted");
+        assertTrue(arrowSeen.await(5, TimeUnit.SECONDS), "first navigation must start");
+        assertFalse(c.writePtyAnswer("10"), "second answer is ignored during navigation");
+        assertFalse(c.writePtyAnswer("TYPE:2:hello"),
+                "other answers are ignored during navigation");
+        assertFalse(c.writePtyAnswer(null),
+                "Cancel is ignored while another answer is navigating");
+        releaseArrow.countDown();
+        long deadline = System.currentTimeMillis() + 5_000L;
+        while (m.getActiveChoiceMenu() != null && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20L);
+        }
+        assertNull(m.getActiveChoiceMenu(), "the answer worker must finish");
+        assertEquals(1, arrows[0], "the second answer must not send another arrow");
+        assertEquals(1, enters[0], "the second answer must not send another Enter");
+        assertEquals(0, otherWrites[0], "the second answer must not write text or digits");
+
+        m.setActiveChoiceMenu(new ChoiceMenuModel(question, options, 0, false, 9));
+        assertTrue(c.writePtyAnswer("10"), "a later answer is accepted after the worker finishes");
+        deadline = System.currentTimeMillis() + 5_000L;
+        while (m.getActiveChoiceMenu() != null && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20L);
+        }
+        assertEquals(2, enters[0], "the later answer completes normally");
+    }
+
+    @Test
+    void optionDisplayMatchesModel_toleratesTruncatedCurrentlyHint() {
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        m.setModelList(List.of("anthropic/claude-sonnet-4.6"), 0);
+        ClaudeSessionController c = new ClaudeSessionController(m, Collections::emptyList);
+
+        assertTrue(c.optionDisplayMatchesModel(
+                "Use the default model (currently anthropic/claude-sonnet-4.6) · $3/$15 per Mtok", 0));
+        assertTrue(c.optionDisplayMatchesModel(
+                "Use the default model (currently anthropic/claud", 0));
+        assertFalse(c.optionDisplayMatchesModel(
+                "Sonnet 4.6 for long sessions · $3/$15 per Mtok", 0));
+        assertTrue(c.optionDisplayMatchesModel("anthropic/claud", 0),
+                "a plain truncated model label is still a prefix of the known name");
+
+        ClaudeSessionModel siblings = new ClaudeSessionModel();
+        siblings.setModelList(List.of("Opus 5", "Opus 5.5"), 0);
+        ClaudeSessionController sc = new ClaudeSessionController(siblings, Collections::emptyList);
+        assertFalse(sc.optionDisplayMatchesModel(
+                        "Opus 5.5             For complex work", 0),
+                "Opus 5.5 must not satisfy the Opus 5 target row");
+        assertFalse(sc.optionDisplayMatchesModel(
+                        "Opus 5               Best for everyday tasks", 1),
+                "Opus 5 must not satisfy the Opus 5.5 target row");
+
+        ClaudeSessionModel variants = new ClaudeSessionModel();
+        variants.setModelList(List.of("Opus 4.7", "Opus 4.7 with 1M context"), 0);
+        ClaudeSessionController vc = new ClaudeSessionController(variants, Collections::emptyList);
+        assertFalse(vc.optionDisplayMatchesModel(
+                        "Opus 4.7 with 1M context · Most capable for complex work", 0),
+                "the 1M variant must not satisfy the plain Opus 4.7 target row");
+        assertFalse(vc.optionDisplayMatchesModel(
+                        "Opus 4.7 · Most capable for complex work", 1),
+                "the plain model must not satisfy the 1M variant target row");
+        assertTrue(vc.optionDisplayMatchesModel(
+                "Opus 4.7 · Most capable for complex work", 0));
+        assertTrue(vc.optionDisplayMatchesModel(
+                "Opus 4.7 with 1M context · Most capable for complex work", 1));
+    }
+
+    @Test
+    void twoDigitAnswerToleratesOneTransientForeignHeaderFrame() throws Exception {
+        String question = "Pick an item";
+        int[] cursor = {9};
+        int[] badFrames = {0};
+        List<ChoiceMenuModel.Option> options = new ArrayList<>();
+        for (int i = 1; i <= 12; i++) {
+            options.add(new ChoiceMenuModel.Option("Item " + i, String.valueOf(i)));
+        }
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        m.setActiveChoiceMenu(new ChoiceMenuModel(question, options, 0, false, cursor[0]));
+        ClaudeSessionController c = new ClaudeSessionController(m, () -> {
+            if (badFrames[0] > 0) {
+                badFrames[0]--;
+                return numberedMenuScreen("Transient prompt", cursor[0], 12);
+            }
+            return numberedMenuScreen(question, cursor[0], 12);
+        });
+        AtomicReference<Integer> submittedCursor = new AtomicReference<>();
+        CountDownLatch entered = new CountDownLatch(1);
+        c.simulatePtyWrite(bytes -> {
+            String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+            if ("\u001b[B".equals(text)) {
+                cursor[0] = 10;
+                badFrames[0] = 1;
+            } else if ("\r".equals(text)) {
+                submittedCursor.set(cursor[0]);
+                entered.countDown();
+            }
+        });
+
+        c.writePtyAnswer("10");
+        assertTrue(entered.await(5, TimeUnit.SECONDS),
+                "a single transient reflow frame must not abort navigation");
+        assertEquals(10, submittedCursor.get());
+    }
+
+    @Test
+    void isModelMenu_recognizesCustomOnlyScrolledModelMenu() {
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        ClaudeSessionController c = new ClaudeSessionController(m, Collections::emptyList);
+        try {
+            java.lang.reflect.Field customIds =
+                    ClaudeSessionController.class.getDeclaredField("customModelIds");
+            customIds.setAccessible(true);
+            customIds.set(c, List.of("mock-custom-1", "mock-custom-2"));
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+        ChoiceMenuModel customMenu = new ChoiceMenuModel("↑ 8. Fable 5", List.of(
+                new ChoiceMenuModel.Option("mock-custom-1          Custom model", "8"),
+                new ChoiceMenuModel.Option("mock-custom-2          Custom model", "9")), 0);
+        ChoiceMenuModel foreignMenu = new ChoiceMenuModel("↑ 8. Fable 5", List.of(
+                new ChoiceMenuModel.Option("Item 8", "8")), 0);
+
+        assertTrue(c.isModelMenu(customMenu),
+                "a known custom model label must identify the /model menu");
+        assertFalse(c.isModelMenu(foreignMenu));
+        ChoiceMenuModel permissionMentioningModel = new ChoiceMenuModel(
+                "Allow editing?", List.of(
+                        new ChoiceMenuModel.Option("Allow editing of sonnet-notes.md", "1")), 0);
+        assertFalse(c.isModelMenu(permissionMentioningModel),
+                "a permission prompt mentioning a model-family word is not the model menu");
+        ChoiceMenuModel pickerWithModelTitle = new ChoiceMenuModel(
+                "Resume Session (1 of 1)", List.of(
+                        new ChoiceMenuModel.Option("Sonnet 5.5 session title", "1")), 0);
+        assertFalse(c.isModelMenu(pickerWithModelTitle),
+                "a session picker whose title mentions a model is not the model menu");
+        assertTrue(c.isModelMenu(new ChoiceMenuModel("Select model", List.of(
+                new ChoiceMenuModel.Option("Item 1", "1")), 0)),
+                "the Select model header identifies the model menu");
+        assertTrue(c.isModelMenu(new ChoiceMenuModel("", List.of(
+                new ChoiceMenuModel.Option("Opus 5.5          For complex work", "1"),
+                new ChoiceMenuModel.Option("Sonnet 5.5        Efficient", "2")), 0)),
+                "label fallback works when the header scrolled off the screen");
+        assertTrue(c.isModelMenu(new ChoiceMenuModel(
+                "default for new sessions. For other/previous model names, specify with --model.",
+                List.of(new ChoiceMenuModel.Option("Opus 5.5          For complex work", "1"),
+                        new ChoiceMenuModel.Option("Sonnet 5.5        Efficient", "2")), 0)),
+                "a wrapped header tail above model labels identifies the model menu");
+        assertFalse(c.isModelMenu(new ChoiceMenuModel("Select a model provider", List.of(
+                new ChoiceMenuModel.Option("Provider 1", "1")), 0)),
+                "a provider picker mentioning a model is not the model menu");
+        assertTrue(c.isModelMenu(new ChoiceMenuModel("↑ hidden", List.of(
+                new ChoiceMenuModel.Option("Default (recommended) ✔  Sonnet 5.5", "1"),
+                new ChoiceMenuModel.Option("Opus 5.5", "2")), 0)),
+                "Default (recommended) and a numbered model label identify the menu");
+    }
+
+    @Test
+    void twoDigitAnswerMovesCursorUpAcrossDisabledRows() throws Exception {
+        String question = "Pick an item";
+        int[] cursor = {14};
+        Set<Integer> disabled = Set.of(11, 12);
+        AtomicReference<List<String>> screen =
+                new AtomicReference<>(numberedMenuScreen(question, cursor[0], 15));
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        List<ChoiceMenuModel.Option> options = new ArrayList<>();
+        for (int i = 1; i <= 15; i++) {
+            options.add(new ChoiceMenuModel.Option("Item " + i, String.valueOf(i)));
+        }
+        m.setActiveChoiceMenu(new ChoiceMenuModel(question, options, 0, false, cursor[0]));
+        ClaudeSessionController c = new ClaudeSessionController(m, screen::get);
+
+        int[] arrows = {0};
+        AtomicReference<Integer> submittedCursor = new AtomicReference<>();
+        CountDownLatch entered = new CountDownLatch(1);
+        c.simulatePtyWrite(bytes -> {
+            String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+            if ("\u001b[A".equals(text)) {
+                arrows[0]++;
+                cursor[0]--;
+                while (disabled.contains(cursor[0])) cursor[0]--;
+                screen.set(numberedMenuScreen(question, cursor[0], 15));
+            } else if ("\u001b[B".equals(text)) {
+                arrows[0]++;
+                cursor[0]++;
+                while (disabled.contains(cursor[0])) cursor[0]++;
+                screen.set(numberedMenuScreen(question, cursor[0], 15));
+            } else if ("\r".equals(text)) {
+                submittedCursor.set(cursor[0]);
+                entered.countDown();
+            }
+        });
+
+        c.writePtyAnswer("10");
+        assertTrue(entered.await(5, TimeUnit.SECONDS), "Enter must be sent");
+        assertEquals(10, submittedCursor.get(),
+                "upward navigation must land on item 10 across disabled rows");
+        assertEquals(2, arrows[0], "two Up presses skip the disabled rows");
+    }
+
+    @Test
+    void failedTwoDigitAnswerOnConversationPickerRestoresPickerState() throws Exception {
+        String question = "↑ hidden";
+        int[] cursor = {2};
+        AtomicReference<List<String>> screen =
+                new AtomicReference<>(numberedMenuScreen(question, cursor[0], 5));
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        List<ChoiceMenuModel.Option> options = new ArrayList<>();
+        for (int i = 1; i <= 5; i++) {
+            options.add(new ChoiceMenuModel.Option("Item " + i, String.valueOf(i)));
+        }
+        m.setActiveChoiceMenu(new ChoiceMenuModel(question, options, 0, false, cursor[0]));
+        ClaudeSessionController c = new ClaudeSessionController(m, screen::get);
+        java.lang.reflect.Field pickerPending =
+                ClaudeSessionController.class.getDeclaredField("pickerSwitchPending");
+        pickerPending.setAccessible(true);
+        pickerPending.setBoolean(c, true);
+        c.simulateTerminalInput(
+                "work".getBytes(java.nio.charset.StandardCharsets.UTF_8), START_MS);
+
+        CountDownLatch escaped = new CountDownLatch(1);
+        c.simulatePtyWrite(bytes -> {
+            String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+            if ("\u001b[B".equals(text)) {
+                cursor[0] = Math.min(cursor[0] + 1, 5);
+                screen.set(numberedMenuScreen(question, cursor[0], 5));
+            } else if ("\u001b".equals(text)) {
+                escaped.countDown();
+            }
+        });
+
+        c.writePtyAnswer("12");
+        assertTrue(escaped.await(5, TimeUnit.SECONDS), "the failed picker must be dismissed");
+        assertFalse(pickerPending.getBoolean(c),
+                "dismissing the picker by a failed answer must restore the picker state");
+        assertEquals("hello", c.simulateTerminalInput(
+                        "hello\r".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                        START_MS + 2L),
+                "the picker search text must not become part of the next prompt");
+    }
+
+    @Test
+    void guiPromptWaitsForModelSwitchToFinish() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            List<String> screen = modelMenuScreen("Switch between Claude models.", 2, 12);
+            ClaudeSessionController c = new ClaudeSessionController(m, () -> screen);
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            java.lang.reflect.Field numbers =
+                    ClaudeSessionController.class.getDeclaredField("standardModelNumbers");
+            numbers.setAccessible(true);
+            numbers.set(c, List.of(2));
+            m.setLifecycle(SessionLifecycle.READY);
+
+            CountDownLatch modelWritten = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            List<String> writes = Collections.synchronizedList(new ArrayList<>());
+            c.simulatePtyWrite(bytes -> {
+                String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                writes.add(text);
+                if ("/model".equals(text)) {
+                    modelWritten.countDown();
+                    try {
+                        release.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+
+            c.switchModel(0);
+            assertTrue(modelWritten.await(5, TimeUnit.SECONDS), "model switch must start");
+            java.util.concurrent.Future<?> send = c.simulateQueueGuiSend("hello");
+            Thread.sleep(100L);
+            assertFalse(writes.contains("hello"),
+                    "a GUI prompt must wait for the model switch to finish");
+            release.countDown();
+            send.get(5, TimeUnit.SECONDS);
+            assertTrue(writes.indexOf("hello") > writes.indexOf("2"),
+                    "the prompt must be written after the model switch's digit");
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void twoDigitAnswerDismissesMenuWhenTargetItemIsUnreachable() throws Exception {
+        String question = "Pick an item";
+        int[] cursor = {2};
+        AtomicReference<List<String>> screen =
+                new AtomicReference<>(numberedMenuScreen(question, cursor[0], 5));
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        List<ChoiceMenuModel.Option> options = new ArrayList<>();
+        for (int i = 1; i <= 5; i++) {
+            options.add(new ChoiceMenuModel.Option("Item " + i, String.valueOf(i)));
+        }
+        m.setActiveChoiceMenu(new ChoiceMenuModel(question, options, 0, false, 2));
+
+        ClaudeSessionController c = new ClaudeSessionController(m, screen::get);
+        CountDownLatch escaped = new CountDownLatch(1);
+        AtomicReference<Boolean> enterSeen = new AtomicReference<>(false);
+        c.simulatePtyWrite(bytes -> {
+            String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+            if ("\u001b[B".equals(text)) {
+                cursor[0] = Math.min(cursor[0] + 1, 5);
+                screen.set(numberedMenuScreen(question, cursor[0], 5));
+            } else if ("\u001b".equals(text)) {
+                escaped.countDown();
+            } else if ("\r".equals(text)) {
+                enterSeen.set(true);
+            }
+        });
+
+        c.writePtyAnswer("12");
+        assertTrue(escaped.await(5, TimeUnit.SECONDS),
+                "an unreachable item must dismiss the menu");
+        assertFalse(enterSeen.get(), "Enter must not submit a different menu item");
+    }
+
+    @Test
+    void twoDigitAnswerDoesNotBlindlySubmitWhenLiveScreenGoesBlank() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            String question = "Pick an item";
+            int[] reads = {0};
+            List<ChoiceMenuModel.Option> options = new ArrayList<>();
+            for (int i = 1; i <= 5; i++) {
+                options.add(new ChoiceMenuModel.Option("Item " + i, String.valueOf(i)));
+            }
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            m.setActiveChoiceMenu(new ChoiceMenuModel(question, options, 0, false, 2));
+            ClaudeSessionController c = new ClaudeSessionController(m, () ->
+                    reads[0]++ == 0
+                            ? numberedMenuScreen(question, 2, 5)
+                            : Collections.emptyList());
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+
+            int[] arrows = {0};
+            int[] escapes = {0};
+            AtomicReference<Boolean> enterSeen = new AtomicReference<>(false);
+            c.simulatePtyWrite(bytes -> {
+                String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                if ("\u001b[B".equals(text)) {
+                    arrows[0]++;
+                } else if ("\u001b".equals(text)) {
+                    escapes[0]++;
+                } else if ("\r".equals(text)) {
+                    enterSeen.set(true);
+                }
+            });
+
+            long startedAt = System.currentTimeMillis();
+            c.writePtyAnswer("10");
+            long deadline = System.currentTimeMillis() + 6_000L;
+            while (m.getActiveChoiceMenu() != null && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertNull(m.getActiveChoiceMenu(), "the answer worker must finish");
+            assertTrue(System.currentTimeMillis() - startedAt < 5_000L,
+                    "the initial identity phase must exit promptly when the menu is gone");
+            assertEquals(0, arrows[0], "no blind arrow presses may be sent in a live session");
+            assertEquals(0, escapes[0], "no ESC may be sent when the answered menu is gone");
+            assertFalse(enterSeen.get(), "Enter must not be submitted without cursor verification");
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void discoverModelsWaitsForChoiceMenuDetectorAfterParserProbe() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            int[] reads = {0};
+            List<String> parserOnly = List.of(
+                    "  1.  Sonnet 5.5      Efficient for routine tasks");
+            ClaudeSessionController c = new ClaudeSessionController(m, () ->
+                    reads[0]++ == 0 ? parserOnly : numberedMenuScreen("Select model", 1, 2));
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+
+            c.discoverModels();
+            long deadline = System.currentTimeMillis() + 6_000L;
+            while (m.getAvailableModels().isEmpty() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertTrue(m.getAvailableModels().contains("Item 1"),
+                    "the detector's menu must be used after the parser probe, got "
+                            + m.getAvailableModels());
+            assertFalse(m.getAvailableModels().contains("Sonnet 5.5"),
+                    "the pre-detection parser window must not be the final result");
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void discoverModelsFallbackKeepsCheckedIndexAfterSkippedUnsupportedOption() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            List<String> lines = List.of(
+                    "────────────────────────────────────────",
+                    "  Select model",
+                    "  Switch between Claude models.",
+                    "    1.  Fable (disabled)  Claude Fable 5 unavailable",
+                    "    2.  X                Not supported in this version",
+                    "  ❯ 3.  Y ✔",
+                    "",
+                    "  Esc to cancel");
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            ClaudeSessionController c = new ClaudeSessionController(m, () -> lines);
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+
+            c.discoverModels();
+            long deadline = System.currentTimeMillis() + 6_000L;
+            while (m.getAvailableModels().isEmpty() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertEquals(List.of("Y"), m.getAvailableModels(),
+                    "the unsupported option must be skipped and the check glyph stripped");
+            assertEquals(0, m.getSelectedModelIndex(),
+                    "the checked model index must follow the filtered model list");
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void discoverModelsRejectsForeignMenuAfterPolling() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            List<String> foreign = List.of(
+                    "    1.  Opus 5.5",
+                    "    2.  Sonnet 5.5",
+                    "────────────────────────────────────────",
+                    "  Do you want to proceed?",
+                    "  ❯ 1.  Sonnet 5.5",
+                    "    2.  Something else",
+                    "",
+                    "  Esc to cancel");
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            java.util.concurrent.atomic.AtomicBoolean foreignVisible =
+                    new java.util.concurrent.atomic.AtomicBoolean(false);
+            ClaudeSessionController c = new ClaudeSessionController(
+                    m, () -> foreignVisible.get() ? foreign : Collections.emptyList());
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            int[] escapes = {0};
+            c.simulatePtyWrite(bytes -> {
+                String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                if ("/model".equals(text)) foreignVisible.set(true);
+                if ("\u001b".equals(text)) escapes[0]++;
+            });
+            java.lang.reflect.Field inProgress =
+                    ClaudeSessionController.class.getDeclaredField("modelDiscoveryInProgress");
+            inProgress.setAccessible(true);
+            java.lang.reflect.Field attempts =
+                    ClaudeSessionController.class.getDeclaredField("modelDiscoveryAttempts");
+            attempts.setAccessible(true);
+
+            c.discoverModels();
+            long deadline = System.currentTimeMillis() + 6_000L;
+            while (inProgress.getBoolean(c) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertFalse(inProgress.getBoolean(c), "discovery must finish");
+            assertTrue(m.getAvailableModels().isEmpty(),
+                    "a foreign menu must not populate the model combo");
+            assertEquals(1, escapes[0],
+                    "only openModelMenu's ESC may be sent; the foreign menu must not be dismissed");
+            assertEquals(0, attempts.getInt(c),
+                    "a rejected foreign menu must allow a later discovery retry");
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void discoverModelsFallsBackToParserWindowWhenDetectorNeverCatchesUp() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            List<String> parserOnly = List.of(
+                    "  1.  Sonnet 5.5      Efficient for routine tasks");
+            ClaudeSessionController c = new ClaudeSessionController(m, () -> parserOnly);
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+
+            c.discoverModels();
+            long deadline = System.currentTimeMillis() + 6_000L;
+            while (m.getAvailableModels().isEmpty() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertEquals(List.of("Sonnet 5.5"), m.getAvailableModels(),
+                    "the parser result is used when ScreenContentDetector never recognises the menu");
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void twoDigitAnswerAbortsWhenAnotherPromptReplacesTheMenuBeforeFirstRead() throws Exception {
+        String answeredQuestion = "Pick an item";
+        String otherQuestion = "Another prompt";
+        int[] reads = {0};
+        List<ChoiceMenuModel.Option> options = new ArrayList<>();
+        for (int i = 1; i <= 12; i++) {
+            options.add(new ChoiceMenuModel.Option("Item " + i, String.valueOf(i)));
+        }
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        m.setActiveChoiceMenu(new ChoiceMenuModel(answeredQuestion, options, 0, false, 2));
+        ClaudeSessionController c = new ClaudeSessionController(m, () ->
+                reads[0]++ < 2
+                        ? numberedMenuScreen(answeredQuestion, 2, 12)
+                        : numberedMenuScreen(otherQuestion, 2, 12));
+
+        int[] arrows = {0};
+        int[] escapes = {0};
+        AtomicReference<Boolean> enterSeen = new AtomicReference<>(false);
+        c.simulatePtyWrite(bytes -> {
+            String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+            if ("\u001b[B".equals(text) || "\u001b[A".equals(text)) {
+                arrows[0]++;
+            } else if ("\u001b".equals(text)) {
+                escapes[0]++;
+            } else if ("\r".equals(text)) {
+                enterSeen.set(true);
+            }
+        });
+
+        c.writePtyAnswer("12");
+        long deadline = System.currentTimeMillis() + 5_000L;
+        while (m.getActiveChoiceMenu() != null && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20L);
+        }
+        assertNull(m.getActiveChoiceMenu(), "the answer worker must finish");
+        assertEquals(0, arrows[0], "no arrows may be sent to the foreign prompt");
+        assertEquals(0, escapes[0], "no ESC may be sent to the foreign prompt");
+        assertFalse(enterSeen.get(), "Enter must not commit an item of the foreign prompt");
+    }
+
+    @Test
+    void pollScreenStateDoesNotClearMenuDuringAnswerNavigation() throws Exception {
+        String question = "Pick an item";
+        List<ChoiceMenuModel.Option> options = new ArrayList<>();
+        for (int i = 1; i <= 12; i++) {
+            options.add(new ChoiceMenuModel.Option("Item " + i, String.valueOf(i)));
+        }
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        m.setActiveChoiceMenu(new ChoiceMenuModel(question, options, 0, false, 9));
+        ClaudeSessionController c = new ClaudeSessionController(m, Collections::emptyList);
+
+        CountDownLatch arrowSeen = new CountDownLatch(1);
+        CountDownLatch releaseArrow = new CountDownLatch(1);
+        c.simulatePtyWrite(bytes -> {
+            String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+            if ("\u001b[B".equals(text)) {
+                arrowSeen.countDown();
+                try {
+                    releaseArrow.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+
+        c.writePtyAnswer("10");
+        assertTrue(arrowSeen.await(5, TimeUnit.SECONDS), "navigation must start");
+        c.pollScreenState();
+        assertNotNull(m.getActiveChoiceMenu(),
+                "the poll must not clear the menu while the answer worker is navigating");
+
+        releaseArrow.countDown();
+        long deadline = System.currentTimeMillis() + 5_000L;
+        while (m.getActiveChoiceMenu() != null && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20L);
+        }
+        assertNull(m.getActiveChoiceMenu(), "the answer worker must finish");
+    }
+
+    @Test
+    void twoDigitAnswerAbortsWhenActiveMenuWasReplacedBeforeDispatch() throws Exception {
+        String answeredQuestion = "Pick an item";
+        String otherQuestion = "Another prompt";
+        List<ChoiceMenuModel.Option> options = new ArrayList<>();
+        for (int i = 1; i <= 12; i++) {
+            options.add(new ChoiceMenuModel.Option("Item " + i, String.valueOf(i)));
+        }
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        m.setActiveChoiceMenu(new ChoiceMenuModel(answeredQuestion, options, 0, false, 2));
+        ClaudeSessionController c = new ClaudeSessionController(m, () ->
+                numberedMenuScreen(otherQuestion, 2, 12));
+
+        int[] arrows = {0};
+        int[] escapes = {0};
+        AtomicReference<Boolean> enterSeen = new AtomicReference<>(false);
+        c.simulatePtyWrite(bytes -> {
+            String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+            if ("\u001b[B".equals(text) || "\u001b[A".equals(text)) {
+                arrows[0]++;
+            } else if ("\u001b".equals(text)) {
+                escapes[0]++;
+            } else if ("\r".equals(text)) {
+                enterSeen.set(true);
+            }
+        });
+
+        c.writePtyAnswer("12");
+        long deadline = System.currentTimeMillis() + 5_000L;
+        while (m.getActiveChoiceMenu() != null && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20L);
+        }
+        assertNull(m.getActiveChoiceMenu(), "the answer worker must finish");
+        assertEquals(0, arrows[0], "no arrows may be sent to the foreign prompt");
+        assertEquals(0, escapes[0], "no ESC may be sent to the foreign prompt");
+        assertFalse(enterSeen.get(), "Enter must not commit an item of the foreign prompt");
+    }
+
+    @Test
+    void twoDigitAnswerAbortsWhenSameTitledMenuShowsDifferentOptions() throws Exception {
+        String question = "Pick an item";
+        int[] reads = {0};
+        boolean[] switched = {false};
+        int[] cursor = {2};
+        List<ChoiceMenuModel.Option> options = new ArrayList<>();
+        for (int i = 1; i <= 12; i++) {
+            options.add(new ChoiceMenuModel.Option("Item " + i, String.valueOf(i)));
+        }
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        m.setActiveChoiceMenu(new ChoiceMenuModel(question, options, 0, false, cursor[0]));
+        ClaudeSessionController c = new ClaudeSessionController(m, () -> {
+            reads[0]++;
+            if (switched[0]) {
+                return numberedMenuScreen(question, cursor[0] + 1, 12, "Other ");
+            }
+            return numberedMenuScreen(question, cursor[0], 12);
+        });
+
+        int[] arrows = {0};
+        int[] escapes = {0};
+        AtomicReference<Boolean> enterSeen = new AtomicReference<>(false);
+        c.simulatePtyWrite(bytes -> {
+            String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+            if ("\u001b[B".equals(text)) {
+                arrows[0]++;
+                switched[0] = true;
+            } else if ("\u001b[A".equals(text)) {
+                arrows[0]++;
+                switched[0] = true;
+            } else if ("\u001b".equals(text)) {
+                escapes[0]++;
+            } else if ("\r".equals(text)) {
+                enterSeen.set(true);
+            }
+        });
+
+        c.writePtyAnswer("12");
+        long deadline = System.currentTimeMillis() + 6_000L;
+        while (m.getActiveChoiceMenu() != null && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20L);
+        }
+        assertNull(m.getActiveChoiceMenu(), "the answer worker must finish");
+        assertEquals(1, arrows[0], "only the first press may be sent before the menu changes");
+        assertEquals(0, escapes[0], "no ESC may be sent to the replacement menu");
+        assertFalse(enterSeen.get(), "Enter must not commit an item of the replacement menu");
+    }
+
+    @Test
+    void discardedEnumerationIsReusedForSameMenuButNotDifferentPrompt() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            ClaudeSessionController c = new ClaudeSessionController(m, Collections::emptyList);
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            int[] arrows = {0};
+            c.simulatePtyWrite(bytes -> {
+                String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                if ("\u001b[B".equals(text) || "\u001b[A".equals(text)) arrows[0]++;
+            });
+            java.lang.reflect.Field inProgress =
+                    ClaudeSessionController.class.getDeclaredField("menuEnumerationInProgress");
+            inProgress.setAccessible(true);
+            java.lang.reflect.Field discarded =
+                    ClaudeSessionController.class.getDeclaredField("lastDiscardedEnumeration");
+            discarded.setAccessible(true);
+
+            List<ChoiceMenuModel.Option> four = new ArrayList<>();
+            for (int i = 1; i <= 4; i++) {
+                four.add(new ChoiceMenuModel.Option(
+                        "Item " + i + " with a long wrapped label", String.valueOf(i)));
+            }
+            ChoiceMenuModel menu = new ChoiceMenuModel(
+                    "Switch between Claude models. Your pick becomes the default", four, 0, true, 2);
+            c.showChoiceMenu(menu);
+            long deadline = System.currentTimeMillis() + 6_000L;
+            Thread.sleep(20L);
+            while (inProgress.getBoolean(c) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertFalse(inProgress.getBoolean(c), "enumeration must finish");
+            assertNull(m.getActiveChoiceMenu(),
+                    "an enumeration that cannot be verified on screen must not be shown");
+            assertNotNull(discarded.get(c), "the discarded result must be remembered");
+            int arrowsAfterFirstWalk = arrows[0];
+            assertTrue(arrowsAfterFirstWalk > 0, "the menu was walked");
+
+            ChoiceMenuModel window = new ChoiceMenuModel("Switch between Claude models. Your",
+                    List.of(new ChoiceMenuModel.Option("Item 1", "1"),
+                            new ChoiceMenuModel.Option("Item 2", "2")), 0, true, 2);
+            c.showChoiceMenu(window);
+            assertEquals(window.options(), m.getActiveChoiceMenu().options(),
+                    "a re-detected window of the discarded menu is shown without re-walking");
+            assertEquals(arrowsAfterFirstWalk, arrows[0], "no extra arrows for the reused menu");
+
+            java.lang.reflect.Field discardedAt =
+                    ClaudeSessionController.class.getDeclaredField("lastDiscardedEnumerationAt");
+            discardedAt.setAccessible(true);
+            discardedAt.setLong(c, System.currentTimeMillis() - 5_000L);
+            int arrowsBeforeExpiry = arrows[0];
+            c.showChoiceMenu(window);
+            assertTrue(inProgress.getBoolean(c),
+                    "an expired discarded enumeration must start a fresh walk");
+            deadline = System.currentTimeMillis() + 6_000L;
+            while (inProgress.getBoolean(c) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertTrue(arrows[0] > arrowsBeforeExpiry, "the expired menu was walked again");
+
+            ChoiceMenuModel other = new ChoiceMenuModel("Another prompt",
+                    List.of(new ChoiceMenuModel.Option("Item 1", "1"),
+                            new ChoiceMenuModel.Option("Item 2", "2")), 0, true, 1);
+            c.showChoiceMenu(other);
+            assertTrue(inProgress.getBoolean(c), "a different prompt must start a new walk");
+            deadline = System.currentTimeMillis() + 6_000L;
+            while (inProgress.getBoolean(c) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertTrue(arrows[0] > arrowsBeforeExpiry, "the different prompt was walked");
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void switchModel_typesGappedMenuNumberForIndexInDigitRange() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            List<String> modelScreen = modelMenuScreen("Switch between Claude models.", 2, 12);
+            ClaudeSessionController c = new ClaudeSessionController(m, () -> modelScreen);
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            java.lang.reflect.Field numbers =
+                    ClaudeSessionController.class.getDeclaredField("standardModelNumbers");
+            numbers.setAccessible(true);
+            numbers.set(c, List.of(2, 3, 4, 5, 6, 7, 8, 9, 10, 11));
+            m.setLifecycle(SessionLifecycle.READY);
+
+            CountDownLatch digitWritten = new CountDownLatch(1);
+            AtomicReference<String> typed = new AtomicReference<>();
+            List<Object> targets = Collections.synchronizedList(new ArrayList<>());
+            c.simulatePtyWriteTargets(t -> targets.add(t));
+            c.simulatePtyWrite(bytes -> {
+                String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                if (text.matches("[0-9]")) {
+                    typed.set(text);
+                    digitWritten.countDown();
+                }
+            });
+
+            c.switchModel(7); // index 7 -> menu number 9, not index + 1 = 8
+            assertTrue(digitWritten.await(5, TimeUnit.SECONDS), "a digit must select the model");
+            assertEquals("9", typed.get());
+            assertNotNull(targets.get(0));
+            assertEquals(1, targets.stream().distinct().count(),
+                    "openModelMenu and the digit write must use one bound connector");
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void switchModel_movesCursorForGappedMenuNumberAtOrAboveTen() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            int[] cursor = {2};
+            String indicatorQuestion = "↑ hidden 8";
+            AtomicReference<List<String>> screen = new AtomicReference<>(
+                    modelMenuScreen(indicatorQuestion, cursor[0], 12));
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            ClaudeSessionController c = new ClaudeSessionController(m, screen::get);
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            java.lang.reflect.Field numbers =
+                    ClaudeSessionController.class.getDeclaredField("standardModelNumbers");
+            numbers.setAccessible(true);
+            numbers.set(c, List.of(2, 3, 4, 5, 6, 7, 8, 9, 11, 12));
+            m.setLifecycle(SessionLifecycle.READY);
+
+            AtomicReference<String> typedDigit = new AtomicReference<>();
+            int[] enters = {0};
+            AtomicReference<Integer> submittedCursor = new AtomicReference<>();
+            CountDownLatch entered = new CountDownLatch(1);
+            c.simulatePtyWrite(bytes -> {
+                String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                if ("\u001b[B".equals(text)) {
+                    if (cursor[0] < 12) cursor[0]++;
+                    screen.set(modelMenuScreen(indicatorQuestion, cursor[0], 12));
+                } else if (text.matches("[0-9]")) {
+                    typedDigit.set(text);
+                } else if ("\r".equals(text)) {
+                    enters[0]++;
+                    if (enters[0] >= 2) {
+                        submittedCursor.set(cursor[0]);
+                        entered.countDown();
+                    }
+                }
+            });
+
+            c.switchModel(8); // index 8 -> menu number 11: arrow path, not digit "9"
+            assertTrue(entered.await(6, TimeUnit.SECONDS), "final Enter must be sent");
+            assertEquals(11, submittedCursor.get());
+            assertNull(typedDigit.get(), "a menu number >= 10 must not be typed as a digit");
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void switchModel_digitAbortsWhenMenuRowNoLongerMatchesModel() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            m.setModelList(List.of("Sonnet 5.5"), 0);
+            List<String> screen = modelMenuScreen("Switch between Claude models.", 2, 12);
+            ClaudeSessionController c = new ClaudeSessionController(m, () -> screen);
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            java.lang.reflect.Field numbers =
+                    ClaudeSessionController.class.getDeclaredField("standardModelNumbers");
+            numbers.setAccessible(true);
+            numbers.set(c, List.of(2));
+            m.setLifecycle(SessionLifecycle.READY);
+            java.lang.reflect.Field inProgress =
+                    ClaudeSessionController.class.getDeclaredField("modelDiscoveryInProgress");
+            inProgress.setAccessible(true);
+
+            int[] digits = {0};
+            int[] enters = {0};
+            int[] escapes = {0};
+            c.simulatePtyWrite(bytes -> {
+                String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                if (text.matches("[0-9]")) {
+                    digits[0]++;
+                } else if ("\u001b".equals(text)) {
+                    escapes[0]++;
+                } else if ("\r".equals(text)) {
+                    enters[0]++;
+                }
+            });
+
+            c.switchModel(0);
+            long deadline = System.currentTimeMillis() + 6_000L;
+            while (inProgress.getBoolean(c) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertFalse(inProgress.getBoolean(c), "the switch worker must finish");
+            assertEquals(0, digits[0], "a mismatching menu row must not be selected by digit");
+            assertEquals(1, enters[0], "only openModelMenu's Enter may be sent");
+            assertEquals(2, escapes[0], "openModelMenu's ESC plus the menu-dismiss ESC");
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void cancelPromptSendsEscDuringNonAbortableAnswerWorker() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            m.setActiveChoiceMenu(new ChoiceMenuModel("Select files", List.of(
+                    new ChoiceMenuModel.Option("Item 1", "1", null, false, true),
+                    new ChoiceMenuModel.Option("Item 2", "2", null, false, true)), 0));
+            ClaudeSessionController c = new ClaudeSessionController(m, Collections::emptyList);
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            CountDownLatch digitWritten = new CountDownLatch(1);
+            CountDownLatch releaseDigit = new CountDownLatch(1);
+            int[] escapes = {0};
+            c.simulatePtyWrite(bytes -> {
+                String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                if ("1".equals(text)) {
+                    digitWritten.countDown();
+                    try {
+                        releaseDigit.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                } else if ("\u001b".equals(text)) {
+                    escapes[0]++;
+                }
+            });
+
+            c.writePtyAnswer("MULTI:1");
+            assertTrue(digitWritten.await(5, TimeUnit.SECONDS), "MULTI worker must start");
+            c.cancelPrompt();
+            assertTrue(escapes[0] >= 1,
+                    "Cancel must still send ESC for a non-abortable answer worker");
+            releaseDigit.countDown();
+            long deadline = System.currentTimeMillis() + 5_000L;
+            while (m.getActiveChoiceMenu() != null && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            java.lang.reflect.Field abortFlag =
+                    ClaudeSessionController.class.getDeclaredField("menuAbortRequested");
+            abortFlag.setAccessible(true);
+            assertFalse(abortFlag.getBoolean(c),
+                    "a non-abortable worker must not leave a stale abort request");
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void cancelPromptAbortsMenuEnumeration() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            ClaudeSessionController c = new ClaudeSessionController(m, Collections::emptyList);
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            int[] escapes = {0};
+            c.simulatePtyWrite(bytes -> {
+                String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                if ("\u001b".equals(text)) escapes[0]++;
+            });
+            java.lang.reflect.Field enumFlag =
+                    ClaudeSessionController.class.getDeclaredField("menuEnumerationInProgress");
+            enumFlag.setAccessible(true);
+            java.lang.reflect.Field pickerPending =
+                    ClaudeSessionController.class.getDeclaredField("pickerSwitchPending");
+            pickerPending.setAccessible(true);
+            pickerPending.setBoolean(c, true);
+            c.simulateTerminalInput(
+                    "work".getBytes(java.nio.charset.StandardCharsets.UTF_8), START_MS);
+            List<ChoiceMenuModel.Option> options = new ArrayList<>();
+            for (int i = 1; i <= 4; i++) {
+                options.add(new ChoiceMenuModel.Option("Item " + i, String.valueOf(i)));
+            }
+            ChoiceMenuModel menu = new ChoiceMenuModel(
+                    "Resume Session (1 of 1)", options, 0, true, 2);
+
+            c.showChoiceMenu(menu);
+            assertTrue(enumFlag.getBoolean(c), "enumeration must be running");
+            c.cancelPrompt();
+            long deadline = System.currentTimeMillis() + 5_000L;
+            while (enumFlag.getBoolean(c) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertFalse(enumFlag.getBoolean(c), "enumeration must stop after Cancel");
+            assertEquals(1, escapes[0], "Cancel must dismiss the enumerated menu");
+            assertNull(m.getActiveChoiceMenu(), "a cancelled enumeration must not publish a menu");
+            assertFalse(pickerPending.getBoolean(c),
+                    "cancelling a picker enumeration must restore the picker state");
+            assertEquals("hello", c.simulateTerminalInput(
+                            "hello\r".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                            START_MS + 2L),
+                    "the picker search text must be discarded on cancel");
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void switchModelIgnoredWhileChoiceMenuIsOpen() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            m.setActiveChoiceMenu(new ChoiceMenuModel("Pick an item", List.of(
+                    new ChoiceMenuModel.Option("Item 1", "1"),
+                    new ChoiceMenuModel.Option("Item 2", "2")), 0));
+            ClaudeSessionController c = new ClaudeSessionController(
+                    m, () -> numberedMenuScreen("Pick an item", 1, 2));
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            java.lang.reflect.Field numbers =
+                    ClaudeSessionController.class.getDeclaredField("standardModelNumbers");
+            numbers.setAccessible(true);
+            numbers.set(c, List.of(2));
+            m.setLifecycle(SessionLifecycle.READY);
+            List<String> writes = Collections.synchronizedList(new ArrayList<>());
+            c.simulatePtyWrite(bytes -> writes.add(
+                    new String(bytes, java.nio.charset.StandardCharsets.UTF_8)));
+
+            c.switchModel(0);
+            Thread.sleep(100L);
+            assertTrue(writes.isEmpty(),
+                    "model switch must not write into an open choice menu");
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void discoverModelsEnumeratesScrollableModelMenuIntoFullCombo() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            int total = 5;
+            int windowSize = 3;
+            int[] cursor = {4};
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            AtomicReference<List<String>> screen = new AtomicReference<>(
+                    scrollableModelWindowScreen(cursor[0], total, windowSize));
+            ClaudeSessionController c = new ClaudeSessionController(m, screen::get);
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            c.simulatePtyWrite(bytes -> {
+                String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                if ("\u001b[B".equals(text)) {
+                    cursor[0] = Math.min(total, cursor[0] + 1);
+                    screen.set(scrollableModelWindowScreen(cursor[0], total, windowSize));
+                } else if ("\u001b[A".equals(text)) {
+                    cursor[0] = Math.max(1, cursor[0] - 1);
+                    screen.set(scrollableModelWindowScreen(cursor[0], total, windowSize));
+                }
+            });
+
+            c.discoverModels();
+            long deadline = System.currentTimeMillis() + 12_000L;
+            while (m.getAvailableModels().isEmpty() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertEquals(List.of("Opus 1", "Opus 2", "Opus 3", "Opus 4", "Opus 5"),
+                    m.getAvailableModels(),
+                    "discovery must enumerate all models outside the initial window");
+            java.lang.reflect.Field numbers =
+                    ClaudeSessionController.class.getDeclaredField("standardModelNumbers");
+            numbers.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            List<Integer> menuNumbers = (List<Integer>) numbers.get(c);
+            assertEquals(List.of(1, 2, 3, 4, 5), menuNumbers);
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    private static List<String> scrollableModelWindowScreen(int cursor, int total, int windowSize) {
+        int maxTop = Math.max(1, total - windowSize + 1);
+        int top = Math.max(1, Math.min(cursor - windowSize + 1, maxTop));
+        int bottom = Math.min(total, top + windowSize - 1);
+        List<String> lines = new ArrayList<>();
+        lines.add("─".repeat(60));
+        lines.add("");
+        for (int i = top; i <= bottom; i++) {
+            String glyph = i == cursor ? "  ❯ "
+                    : (i == top && top > 1 ? "  ↑ "
+                            : (i == bottom && bottom < total ? "  ↓ " : "    "));
+            lines.add(glyph + i + ".  Opus " + i + "          Description " + i);
+        }
+        if (bottom < total) lines.add("     … +" + (total - bottom) + " models");
+        lines.add("");
+        lines.add("  Esc to cancel");
+        return lines;
+    }
+
+    @Test
+    void modelSwitchIgnoredWhileQueuedPromptSendIsPending() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            List<String> screen = modelMenuScreen("Switch between Claude models.", 2, 12);
+            ClaudeSessionController c = new ClaudeSessionController(m, () -> screen);
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            java.lang.reflect.Field numbers =
+                    ClaudeSessionController.class.getDeclaredField("standardModelNumbers");
+            numbers.setAccessible(true);
+            numbers.set(c, List.of(2));
+            m.setLifecycle(SessionLifecycle.READY);
+            java.lang.reflect.Field enumFlag =
+                    ClaudeSessionController.class.getDeclaredField("menuEnumerationInProgress");
+            enumFlag.setAccessible(true);
+            java.lang.reflect.Field inProgress =
+                    ClaudeSessionController.class.getDeclaredField("modelDiscoveryInProgress");
+            inProgress.setAccessible(true);
+            enumFlag.setBoolean(c, true);
+
+            List<String> writes = Collections.synchronizedList(new ArrayList<>());
+            c.simulatePtyWrite(bytes -> writes.add(
+                    new String(bytes, java.nio.charset.StandardCharsets.UTF_8)));
+
+            java.util.concurrent.Future<?> send = c.simulateQueueGuiSend("hello");
+            Thread.sleep(100L);
+            c.switchModel(0);
+            assertFalse(inProgress.getBoolean(c),
+                    "the switch must be rejected while a queued prompt send is pending");
+            enumFlag.setBoolean(c, false);
+            send.get(5, TimeUnit.SECONDS);
+            assertEquals(2, writes.size(), "only the prompt text and its Enter may be written");
+            assertTrue(writes.contains("hello"));
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void switchModelAbortsIfMenuPublishedWhileWaitingForEnumeration() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            List<String> screen = modelMenuScreen("Switch between Claude models.", 2, 12);
+            ClaudeSessionController c = new ClaudeSessionController(m, () -> screen);
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            java.lang.reflect.Field numbers =
+                    ClaudeSessionController.class.getDeclaredField("standardModelNumbers");
+            numbers.setAccessible(true);
+            numbers.set(c, List.of(2));
+            m.setLifecycle(SessionLifecycle.READY);
+            java.lang.reflect.Field enumFlag =
+                    ClaudeSessionController.class.getDeclaredField("menuEnumerationInProgress");
+            enumFlag.setAccessible(true);
+            enumFlag.setBoolean(c, true);
+            java.lang.reflect.Field inProgress =
+                    ClaudeSessionController.class.getDeclaredField("modelDiscoveryInProgress");
+            inProgress.setAccessible(true);
+
+            List<String> writes = Collections.synchronizedList(new ArrayList<>());
+            c.simulatePtyWrite(bytes -> writes.add(
+                    new String(bytes, java.nio.charset.StandardCharsets.UTF_8)));
+
+            c.switchModel(0);
+            Thread.sleep(100L);
+            m.setActiveChoiceMenu(new ChoiceMenuModel("Resume Session (1 of 1)", List.of(
+                    new ChoiceMenuModel.Option("Item 1", "1")), 0));
+            enumFlag.setBoolean(c, false);
+            long deadline = System.currentTimeMillis() + 6_000L;
+            while (inProgress.getBoolean(c) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertFalse(inProgress.getBoolean(c), "the switch worker must finish");
+            assertTrue(writes.isEmpty(),
+                    "the switch must abort if a choice menu was published while waiting");
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void switchModelIgnoredWhileMenuEnumerationInProgress() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            List<String> screen = modelMenuScreen("Switch between Claude models.", 2, 12);
+            ClaudeSessionController c = new ClaudeSessionController(m, () -> screen);
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            java.lang.reflect.Field numbers =
+                    ClaudeSessionController.class.getDeclaredField("standardModelNumbers");
+            numbers.setAccessible(true);
+            numbers.set(c, List.of(2));
+            m.setLifecycle(SessionLifecycle.READY);
+            java.lang.reflect.Field enumFlag =
+                    ClaudeSessionController.class.getDeclaredField("menuEnumerationInProgress");
+            enumFlag.setAccessible(true);
+            enumFlag.setBoolean(c, true);
+            java.lang.reflect.Field inProgress =
+                    ClaudeSessionController.class.getDeclaredField("modelDiscoveryInProgress");
+            inProgress.setAccessible(true);
+
+            List<String> writes = Collections.synchronizedList(new ArrayList<>());
+            c.simulatePtyWrite(bytes -> writes.add(
+                    new String(bytes, java.nio.charset.StandardCharsets.UTF_8)));
+
+            c.switchModel(0);
+            Thread.sleep(150L);
+            assertTrue(writes.isEmpty(),
+                    "model switch must be ignored while menu enumeration is in progress");
+            assertFalse(inProgress.getBoolean(c), "no switch worker may be started");
+            enumFlag.setBoolean(c, false);
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void switchModel_customModelWaitsForAnswerNavigation() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            String question = "Pick an item";
+            int[] cursor = {9};
+            AtomicReference<List<String>> screen =
+                    new AtomicReference<>(numberedMenuScreen(question, cursor[0], 12));
+            List<ChoiceMenuModel.Option> options = new ArrayList<>();
+            for (int i = 1; i <= 12; i++) {
+                options.add(new ChoiceMenuModel.Option("Item " + i, String.valueOf(i)));
+            }
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            m.setActiveChoiceMenu(new ChoiceMenuModel(question, options, 0, false, cursor[0]));
+            ClaudeSessionController c = new ClaudeSessionController(m, screen::get);
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            java.lang.reflect.Field stdCount =
+                    ClaudeSessionController.class.getDeclaredField("standardModelCount");
+            stdCount.setAccessible(true);
+            stdCount.setInt(c, 1);
+            java.lang.reflect.Field customIds =
+                    ClaudeSessionController.class.getDeclaredField("customModelIds");
+            customIds.setAccessible(true);
+            customIds.set(c, List.of("openai/gpt-4o"));
+            m.setLifecycle(SessionLifecycle.READY);
+            java.lang.reflect.Field inProgress =
+                    ClaudeSessionController.class.getDeclaredField("modelDiscoveryInProgress");
+            inProgress.setAccessible(true);
+
+            CountDownLatch arrowSeen = new CountDownLatch(1);
+            CountDownLatch releaseArrow = new CountDownLatch(1);
+            CountDownLatch customWritten = new CountDownLatch(1);
+            List<String> writes = Collections.synchronizedList(new ArrayList<>());
+            c.simulatePtyWrite(bytes -> {
+                String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                writes.add(text);
+                if ("\u001b[B".equals(text)) {
+                    arrowSeen.countDown();
+                    try {
+                        releaseArrow.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                    cursor[0] = 10;
+                    screen.set(numberedMenuScreen(question, cursor[0], 12));
+                } else if (text.startsWith("/model openai/gpt-4o")) {
+                    customWritten.countDown();
+                }
+            });
+
+            c.writePtyAnswer("10");
+            assertTrue(arrowSeen.await(5, TimeUnit.SECONDS), "answer navigation must start");
+            c.switchModel(1); // custom model index 1
+            Thread.sleep(100L);
+            assertEquals(1, customWritten.getCount(),
+                    "custom model switch must wait for answer navigation to finish");
+            releaseArrow.countDown();
+            assertTrue(customWritten.await(5, TimeUnit.SECONDS),
+                    "custom model switch must proceed after answer navigation");
+            long deadline = System.currentTimeMillis() + 6_000L;
+            while (inProgress.getBoolean(c) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertFalse(inProgress.getBoolean(c), "the switch worker must finish");
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void pollScreenStateDoesNotDiscoverModelsDuringAnswerOrPromptSend() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            m.setLifecycle(SessionLifecycle.READY);
+            ClaudeSessionController c = new ClaudeSessionController(m, Collections::emptyList);
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            List<String> writes = Collections.synchronizedList(new ArrayList<>());
+            c.simulatePtyWrite(bytes -> writes.add(
+                    new String(bytes, java.nio.charset.StandardCharsets.UTF_8)));
+            java.lang.reflect.Field answerFlag =
+                    ClaudeSessionController.class.getDeclaredField("answerNavigationInProgress");
+            answerFlag.setAccessible(true);
+            java.lang.reflect.Field guiFlag =
+                    ClaudeSessionController.class.getDeclaredField("guiPromptSendInProgress");
+            guiFlag.setAccessible(true);
+
+            answerFlag.setBoolean(c, true);
+            c.pollScreenState();
+            Thread.sleep(100L);
+            assertTrue(writes.isEmpty(), "no model discovery during answer navigation");
+            answerFlag.setBoolean(c, false);
+
+            guiFlag.setBoolean(c, true);
+            c.pollScreenState();
+            Thread.sleep(100L);
+            assertTrue(writes.isEmpty(), "no model discovery during a GUI prompt send");
+            guiFlag.setBoolean(c, false);
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void cancelPromptAbortsRunningAnswerNavigation() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            String question = "Pick an item";
+            int[] cursor = {9};
+            AtomicReference<List<String>> screen =
+                    new AtomicReference<>(numberedMenuScreen(question, cursor[0], 12));
+            List<ChoiceMenuModel.Option> options = new ArrayList<>();
+            for (int i = 1; i <= 12; i++) {
+                options.add(new ChoiceMenuModel.Option("Item " + i, String.valueOf(i)));
+            }
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            m.setActiveChoiceMenu(new ChoiceMenuModel(question, options, 0, false, cursor[0]));
+            ClaudeSessionController c = new ClaudeSessionController(m, screen::get);
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+
+            CountDownLatch arrowSeen = new CountDownLatch(1);
+            CountDownLatch releaseArrow = new CountDownLatch(1);
+            int[] escapes = {0};
+            c.simulatePtyWrite(bytes -> {
+                String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                if ("\u001b[B".equals(text)) {
+                    arrowSeen.countDown();
+                    try {
+                        releaseArrow.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                    cursor[0] = 10;
+                    screen.set(numberedMenuScreen(question, cursor[0], 12));
+                } else if ("\u001b".equals(text)) {
+                    escapes[0]++;
+                }
+            });
+
+            c.writePtyAnswer("10");
+            assertTrue(arrowSeen.await(5, TimeUnit.SECONDS), "navigation must start");
+            c.cancelPrompt();
+            assertEquals(0, escapes[0],
+                    "Cancel must not write ESC while the answer worker is blocked");
+            releaseArrow.countDown();
+            long deadline = System.currentTimeMillis() + 5_000L;
+            while (m.getActiveChoiceMenu() != null && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertNull(m.getActiveChoiceMenu(), "the answer worker must finish");
+            assertEquals(1, escapes[0],
+                    "cancelling must abort navigation and dismiss the open menu");
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void switchModel_isIgnoredWhileAnotherModelOperationIsInProgress() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            List<String> screen = modelMenuScreen("Switch between Claude models.", 2, 12);
+            ClaudeSessionController c = new ClaudeSessionController(m, () -> screen);
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            java.lang.reflect.Field numbers =
+                    ClaudeSessionController.class.getDeclaredField("standardModelNumbers");
+            numbers.setAccessible(true);
+            numbers.set(c, List.of(2, 3));
+            m.setLifecycle(SessionLifecycle.READY);
+            java.lang.reflect.Field inProgress =
+                    ClaudeSessionController.class.getDeclaredField("modelDiscoveryInProgress");
+            inProgress.setAccessible(true);
+
+            CountDownLatch modelWritten = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            List<String> writes = Collections.synchronizedList(new ArrayList<>());
+            c.simulatePtyWrite(bytes -> {
+                String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                writes.add(text);
+                if ("/model".equals(text)) {
+                    modelWritten.countDown();
+                    try {
+                        release.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+
+            c.switchModel(0);
+            assertTrue(modelWritten.await(5, TimeUnit.SECONDS), "first switch must start");
+            c.switchModel(1);
+            assertFalse(c.writePtyAnswer("10"),
+                    "menu answers are ignored while a model switch is in progress");
+            release.countDown();
+            long deadline = System.currentTimeMillis() + 6_000L;
+            while (inProgress.getBoolean(c) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertFalse(inProgress.getBoolean(c), "the switch worker must finish");
+            assertEquals(1, writes.stream().filter("/model"::equals).count(),
+                    "the second switch must not open the menu again");
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void switchModel_offWindowDigitUsesVerifiedNavigationAndAbortsIfStuck() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            List<String> screen = modelMenuWindowScreen(
+                    "Switch between Claude models.", 9, 8, 12);
+            ClaudeSessionController c = new ClaudeSessionController(m, () -> screen);
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            java.lang.reflect.Field numbers =
+                    ClaudeSessionController.class.getDeclaredField("standardModelNumbers");
+            numbers.setAccessible(true);
+            numbers.set(c, List.of(2)); // menu number 2 is outside the visible window 8..12
+            m.setLifecycle(SessionLifecycle.READY);
+            java.lang.reflect.Field inProgress =
+                    ClaudeSessionController.class.getDeclaredField("modelDiscoveryInProgress");
+            inProgress.setAccessible(true);
+
+            int[] digits = {0};
+            int[] arrows = {0};
+            int[] enters = {0};
+            int[] escapes = {0};
+            c.simulatePtyWrite(bytes -> {
+                String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                if (text.matches("[0-9]")) {
+                    digits[0]++;
+                } else if ("\u001b[A".equals(text) || "\u001b[B".equals(text)) {
+                    arrows[0]++;
+                } else if ("\r".equals(text)) {
+                    enters[0]++;
+                } else if ("\u001b".equals(text)) {
+                    escapes[0]++;
+                }
+            });
+
+            c.switchModel(0);
+            long deadline = System.currentTimeMillis() + 6_000L;
+            while (inProgress.getBoolean(c) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertFalse(inProgress.getBoolean(c), "the switch worker must finish");
+            assertEquals(0, digits[0], "an off-window target must not be typed blindly");
+            assertTrue(arrows[0] >= 1, "verified arrow navigation must be attempted");
+            assertEquals(1, enters[0], "only openModelMenu's Enter may be sent");
+            assertEquals(2, escapes[0], "openModelMenu's ESC plus the abort ESC");
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void menuAnswerIgnoredWhileGuiPromptSendInProgress() throws Exception {
+        CountDownLatch pauseReached = new CountDownLatch(1);
+        CountDownLatch releasePause = new CountDownLatch(1);
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        List<ChoiceMenuModel.Option> options = new ArrayList<>();
+        for (int i = 1; i <= 12; i++) {
+            options.add(new ChoiceMenuModel.Option("Item " + i, String.valueOf(i)));
+        }
+        m.setActiveChoiceMenu(new ChoiceMenuModel("Pick an item", options, 0, false, 9));
+        ClaudeSessionController c = new ClaudeSessionController(m, Collections::emptyList) {
+            @Override
+            void pauseGuiSend() throws InterruptedException {
+                pauseReached.countDown();
+                releasePause.await(5, TimeUnit.SECONDS);
+            }
+        };
+        List<String> writes = Collections.synchronizedList(new ArrayList<>());
+        c.simulatePtyWrite(bytes -> writes.add(
+                new String(bytes, java.nio.charset.StandardCharsets.UTF_8)));
+
+        java.util.concurrent.Future<?> send = c.simulateQueueGuiSend("hello");
+        assertTrue(pauseReached.await(5, TimeUnit.SECONDS), "prompt send must reach its pause");
+        assertFalse(c.writePtyAnswer("10"),
+                "a menu answer is ignored while a GUI prompt send is in progress");
+        releasePause.countDown();
+        send.get(5, TimeUnit.SECONDS);
+        assertEquals(2, writes.size(), "only the prompt text and its Enter may be written");
+        assertTrue(writes.contains("hello"));
+        assertNotNull(m.getActiveChoiceMenu(), "the ignored answer must keep the menu open");
+    }
+
+    @Test
+    void guiPromptWaitsForAnswerNavigationToFinish() throws Exception {
+        String question = "Pick an item";
+        List<ChoiceMenuModel.Option> options = new ArrayList<>();
+        for (int i = 1; i <= 12; i++) {
+            options.add(new ChoiceMenuModel.Option("Item " + i, String.valueOf(i)));
+        }
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        m.setActiveChoiceMenu(new ChoiceMenuModel(question, options, 0, false, 9));
+        ClaudeSessionController c = new ClaudeSessionController(m, Collections::emptyList);
+
+        List<String> writes = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch arrowSeen = new CountDownLatch(1);
+        CountDownLatch releaseArrow = new CountDownLatch(1);
+        c.simulatePtyWrite(bytes -> {
+            String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+            writes.add(text);
+            if ("\u001b[B".equals(text)) {
+                arrowSeen.countDown();
+                try {
+                    releaseArrow.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+
+        c.writePtyAnswer("10");
+        assertTrue(arrowSeen.await(5, TimeUnit.SECONDS), "navigation must start");
+        java.util.concurrent.Future<?> queued = c.simulateQueueGuiSend("hello");
+        Thread.sleep(100L);
+        assertFalse(writes.contains("hello"),
+                "a GUI prompt must wait until menu navigation finishes");
+        releaseArrow.countDown();
+        queued.get(5, TimeUnit.SECONDS);
+        assertTrue(writes.indexOf("hello") > writes.indexOf("\r"),
+                "the prompt must be written after the answer worker's Enter");
+    }
+
+    @Test
+    void switchModel_arrowAbortsWhenTargetRowNoLongerMatchesModel() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            int[] cursor = {2};
+            String question = "Switch between Claude models.";
+            AtomicReference<List<String>> screen = new AtomicReference<>(
+                    modelMenuScreen(question, cursor[0], 12));
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            m.setModelList(List.of("M0", "M1", "M2", "M3", "M4", "M5", "M6", "M7",
+                    "Sonnet 5.5", "M9"), 0);
+            ClaudeSessionController c = new ClaudeSessionController(m, screen::get);
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            java.lang.reflect.Field numbers =
+                    ClaudeSessionController.class.getDeclaredField("standardModelNumbers");
+            numbers.setAccessible(true);
+            numbers.set(c, List.of(1, 2, 3, 4, 5, 6, 7, 8, 11, 12));
+            m.setLifecycle(SessionLifecycle.READY);
+            java.lang.reflect.Field inProgress =
+                    ClaudeSessionController.class.getDeclaredField("modelDiscoveryInProgress");
+            inProgress.setAccessible(true);
+
+            int[] enters = {0};
+            int[] escapes = {0};
+            c.simulatePtyWrite(bytes -> {
+                String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                if ("\u001b[B".equals(text)) {
+                    if (cursor[0] < 12) cursor[0]++;
+                    screen.set(modelMenuScreen(question, cursor[0], 12));
+                } else if ("\r".equals(text)) {
+                    enters[0]++;
+                } else if ("\u001b".equals(text)) {
+                    escapes[0]++;
+                }
+            });
+
+            c.switchModel(8); // menu number 11 shows "Opus 11", not "Sonnet 5.5"
+            long deadline = System.currentTimeMillis() + 6_000L;
+            while (inProgress.getBoolean(c) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertFalse(inProgress.getBoolean(c), "the switch worker must finish");
+            assertEquals(1, enters[0], "only openModelMenu's Enter may be sent");
+            assertEquals(2, escapes[0], "openModelMenu's ESC plus the menu-dismiss ESC");
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void switchModel_abortsOnNonModelMenuWithoutSendingEsc() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        try {
+            ClaudeSessionModel m = new ClaudeSessionModel();
+            ClaudeSessionController c = new ClaudeSessionController(m, () ->
+                    numberedMenuScreen("Allow editing models.json?", 2, 12));
+            c.simulateConnector(
+                    new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            java.lang.reflect.Field numbers =
+                    ClaudeSessionController.class.getDeclaredField("standardModelNumbers");
+            numbers.setAccessible(true);
+            numbers.set(c, List.of(2, 3, 4, 5, 6, 7, 8, 9, 11, 12));
+            m.setLifecycle(SessionLifecycle.READY);
+            java.lang.reflect.Field inProgress =
+                    ClaudeSessionController.class.getDeclaredField("modelDiscoveryInProgress");
+            inProgress.setAccessible(true);
+
+            int[] arrows = {0};
+            int[] enters = {0};
+            int[] escapes = {0};
+            c.simulatePtyWrite(bytes -> {
+                String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                if ("\u001b[B".equals(text) || "\u001b[A".equals(text)) {
+                    arrows[0]++;
+                } else if ("\u001b".equals(text)) {
+                    escapes[0]++;
+                } else if ("\r".equals(text)) {
+                    enters[0]++;
+                }
+            });
+
+            c.switchModel(8);
+            long deadline = System.currentTimeMillis() + 6_000L;
+            while (inProgress.getBoolean(c) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertFalse(inProgress.getBoolean(c), "the switch worker must finish");
+            assertEquals(0, arrows[0], "no arrows may be sent to the foreign menu");
+            assertEquals(1, enters[0], "only openModelMenu's Enter may be sent");
+            assertEquals(1, escapes[0], "only openModelMenu's ESC may be sent");
+        } finally {
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void modelMenuNumber_handoffFromScrolledMenuKeepsOriginalNumbers() throws Exception {
+        List<ChoiceMenuModel.Option> options = new ArrayList<>();
+        for (int i = 5; i <= 17; i++) {
+            options.add(new ChoiceMenuModel.Option(
+                    "Opus " + i + "          Description " + i, String.valueOf(i)));
+        }
+        ChoiceMenuModel menu = new ChoiceMenuModel(
+                "Switch between Claude models.", options, 4, true, 14);
+        io.github.nbplugins.claudecodegui.process.ModelMenuParser.ModelDiscovery discovery =
+                new io.github.nbplugins.claudecodegui.process.ModelMenuParser().parse(
+                        io.github.nbplugins.claudecodegui.process.MenuEnumerator.toScreenLines(menu));
+
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        ClaudeSessionController c = new ClaudeSessionController(m, Collections::emptyList);
+        java.lang.reflect.Field numbers =
+                ClaudeSessionController.class.getDeclaredField("standardModelNumbers");
+        numbers.setAccessible(true);
+        numbers.set(c, discovery.menuNumbers());
+
+        assertEquals(5, c.modelMenuNumber(0));
+        assertEquals(17, c.modelMenuNumber(discovery.menuNumbers().size() - 1));
     }
 
     /**
