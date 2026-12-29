@@ -592,6 +592,60 @@ class ClaudeSessionControllerTest {
     }
 
     @Test
+    void historyAboveTheInputPromptDoesNotKeepMenuOpen() {
+        AtomicReference<List<String>> screenRef = new AtomicReference<>(askDialogScreen(3));
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        ClaudeSessionController c = new ClaudeSessionController(m, screenRef::get);
+        c.pollScreenState();
+
+        List<String> idle = new ArrayList<>(askDialogScreen(1));
+        idle.add("\u2500".repeat(60));
+        idle.add("\u276f ");
+        idle.add("\u2500".repeat(60));
+        screenRef.set(idle);
+        c.pollScreenState();
+        c.pollScreenState();
+        assertNull(m.getActiveChoiceMenu(), "a live input prompt below means the dialog is gone");
+    }
+
+    @Test
+    void scrollingPickerAfterEmptyPollIsEnumerated() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        AtomicReference<List<String>> screenRef = new AtomicReference<>(askDialogScreen(3));
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        ClaudeSessionController c = new ClaudeSessionController(m, screenRef::get);
+        try {
+            c.simulateConnector(new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            java.util.concurrent.atomic.AtomicInteger arrows =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            c.simulatePtyWrite(bytes -> {
+                String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                if ("\u001b[B".equals(text) || "\u001b[A".equals(text)) arrows.incrementAndGet();
+            });
+            c.pollScreenState();
+
+            screenRef.set(Arrays.asList("\u25cf working"));
+            c.pollScreenState();
+
+            List<String> picker = new ArrayList<>(numberedMenuScreen("Pick an item", 1, 4));
+            picker.add(picker.size() - 2, "    \u2026 +7 items");
+            screenRef.set(picker);
+            c.pollScreenState();
+
+            long deadline = System.currentTimeMillis() + 5_000L;
+            while (arrows.get() == 0 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertTrue(arrows.get() > 0, "a new scrolling picker must be walked");
+        } finally {
+            c.stopProcess();
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
     void pollScreenStateKeepsMenuOnSingleFrameWithoutOptions() {
         List<String> history = Arrays.asList("\u276f some earlier prompt", "\u25cf some earlier answer");
         AtomicReference<List<String>> screenRef = new AtomicReference<>(askDialogScreen(3));

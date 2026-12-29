@@ -349,11 +349,17 @@ public final class ScreenContentDetector {
      *
      * @param screenLines rendered screen lines
      * @return a menu holding only the cursor option, or empty if no option has the cursor
+     *         or a separator or input prompt follows it (the option is then only history)
      */
     public Optional<ChoiceMenuModel> detectCursorOption(List<String> screenLines) {
         if (screenLines == null) return Optional.empty();
         for (int i = screenLines.size() - 1; i >= 0; i--) {
             String line = screenLines.get(i).trim();
+            // A half-drawn dialog has nothing but its own lines below the cursor option.
+            if (isSeparatorLine(line) || isSeparatorLineWithLabel(line)
+                    || INPUT_PROMPT.matcher(line).find()) {
+                return Optional.empty();
+            }
             if (!CURSOR_LINE.matcher(line).matches()) continue;
             String question = "";
             for (int q = i - 1; q >= 0; q--) {

@@ -5734,7 +5734,6 @@ public class ClaudeSessionController {
                 && !answerNavigationInProgress) {
             Optional<ChoiceMenuModel> menuOpt = screenContentDetector.detectChoiceMenu(lines);
             if (menuOpt.isPresent()) {
-                emptyMenuPolls = 0;
                 applyDetectedChoiceMenu(menuOpt.get(), "[pollScreenState] ");
             } else if (model.getActiveChoiceMenu() != null && !screenContentDetector.detectYesNoPrompt(lines)) {
                 // For unnumbered menus (ARROW: responses), don't dismiss from the screen-poll timer.
@@ -6193,6 +6192,15 @@ public class ClaudeSessionController {
     }
 
     private void applyDetectedChoiceMenu(ChoiceMenuModel newMenu, String logTag) {
+        // The previous menu left the screen and is only held by the dismissal debounce, so a
+        // different scrolling picker is a new one: it must go through showChoiceMenu() to
+        // have its hidden items enumerated.
+        if (emptyMenuPolls > 0 && newMenu.scrollable() && model.getActiveChoiceMenu() != null
+                && !sameMenu(newMenu, model.getActiveChoiceMenu())
+                && !isShrunkViewOf(newMenu, model.getActiveChoiceMenu())) {
+            clearActiveChoiceMenu();
+        }
+        emptyMenuPolls = 0;
         ChoiceMenuModel current = model.getActiveChoiceMenu();
         if (current == null) {
             pendingChoiceMenuCandidate = null;
