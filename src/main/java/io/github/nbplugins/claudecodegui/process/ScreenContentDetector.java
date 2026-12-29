@@ -343,6 +343,31 @@ public final class ScreenContentDetector {
     }
 
     /**
+     * Reads the bottom-most option carrying the cursor glyph and the line above the option
+     * list, without the guards of {@link #detectChoiceMenu(List)}. Meant for recognising a
+     * half-drawn frame of an already detected menu, never for detecting a new one.
+     *
+     * @param screenLines rendered screen lines
+     * @return a menu holding only the cursor option, or empty if no option has the cursor
+     */
+    public Optional<ChoiceMenuModel> detectCursorOption(List<String> screenLines) {
+        if (screenLines == null) return Optional.empty();
+        for (int i = screenLines.size() - 1; i >= 0; i--) {
+            String line = screenLines.get(i).trim();
+            if (!CURSOR_LINE.matcher(line).matches()) continue;
+            String question = "";
+            for (int q = i - 1; q >= 0; q--) {
+                String above = screenLines.get(q).trim();
+                if (above.isBlank()) continue;
+                if (!isSeparatorLine(above)) question = above;
+                break;
+            }
+            return Optional.of(new ChoiceMenuModel(question, List.of(extractOption(line, 1)), 0));
+        }
+        return Optional.empty();
+    }
+
+    /**
      * Whether a duplicate-row candidate (same response number) should replace the
      * existing one: a cursor/checked row beats a scroll-hint preview, then the longer
      * display wins.

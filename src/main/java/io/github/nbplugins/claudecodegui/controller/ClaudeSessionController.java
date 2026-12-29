@@ -734,6 +734,12 @@ public class ClaudeSessionController {
      */
     private ChoiceMenuModel pendingChoiceMenuCandidate;
 
+    /** Consecutive {@link #pollScreenState} ticks that found the active menu gone. */
+    private int emptyMenuPolls;
+
+    /** Empty polls needed before {@link #pollScreenState} dismisses the active menu. */
+    private static final int MENU_GONE_POLLS = 2;
+
     /**
      * A newly detected edit mode that differs from the model's current mode, held
      * pending a second consecutive confirming detection before it replaces the
@@ -5728,6 +5734,7 @@ public class ClaudeSessionController {
                 && !answerNavigationInProgress) {
             Optional<ChoiceMenuModel> menuOpt = screenContentDetector.detectChoiceMenu(lines);
             if (menuOpt.isPresent()) {
+                emptyMenuPolls = 0;
                 applyDetectedChoiceMenu(menuOpt.get(), "[pollScreenState] ");
             } else if (model.getActiveChoiceMenu() != null && !screenContentDetector.detectYesNoPrompt(lines)) {
                 // For unnumbered menus (ARROW: responses), don't dismiss from the screen-poll timer.
@@ -5738,7 +5745,10 @@ public class ClaudeSessionController {
                 ChoiceMenuModel active = model.getActiveChoiceMenu();
                 boolean isUnnumbered = !active.options().isEmpty()
                         && active.options().get(0).response().startsWith("ARROW:");
-                if (!isUnnumbered) {
+                if (isUnnumbered || isPartialViewOf(lines, active)) {
+                    emptyMenuPolls = 0;
+                } else if (++emptyMenuPolls >= MENU_GONE_POLLS) {
+                    // A single frame may be a redraw that has not reached the menu yet.
                     LOG.fine("[pollScreenState] menu gone from screen, dismissing");
                     clearActiveChoiceMenu();
                 }
@@ -5908,6 +5918,9 @@ public class ClaudeSessionController {
             if (req.isEmpty()) {
                 // Don't dismiss if a Y/n trust prompt is still on screen
                 if (!lines.isEmpty() && screenContentDetector.detectYesNoPrompt(lines)) {
+                    return;
+                }
+                if (isPartialViewOf(lines, model.getActiveChoiceMenu())) {
                     return;
                 }
                 LOG.fine("[screen prompt] menu gone from screen, dismissing");
@@ -6233,6 +6246,19 @@ public class ClaudeSessionController {
     }
 
     /**
+     * Returns {@code true} when the screen still shows the start of {@code current}: its
+     * question followed by one of its options under the cursor. Claude redraws the dialog
+     * after the choice panel shrinks the terminal, and a frame holding only the first
+     * option is rejected by the detector. Dismissing the menu then would grow the terminal,
+     * trigger another redraw and make the panel open and close endlessly.
+     */
+    private boolean isPartialViewOf(List<String> lines, ChoiceMenuModel current) {
+        return screenContentDetector.detectCursorOption(lines)
+                .map(partial -> isShrunkViewOf(partial, current))
+                .orElse(false);
+    }
+
+    /**
      * Whether two question lines can belong to the same menu: equal text, or at
      * least one is a scroll indicator (the header may disappear or change on reflow).
      */
@@ -6262,6 +6288,7 @@ public class ClaudeSessionController {
      */
     private void clearActiveChoiceMenu() {
         pendingChoiceMenuCandidate = null;
+        emptyMenuPolls = 0;
         model.clearChoiceMenu();
     }
 
