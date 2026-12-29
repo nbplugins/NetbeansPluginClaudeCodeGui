@@ -504,7 +504,8 @@ class ClaudeSessionControllerTest {
                 "esc to interrupt"
         ));
 
-        // Second poll: menu gone from screen — must clear it
+        // Menu gone from screen — cleared once confirmed by two polls
+        c.pollScreenState();
         c.pollScreenState();
         assertNull(m.getActiveChoiceMenu(),
                 "pollScreenState must clear stale menu when it disappears from screen");
@@ -539,12 +540,144 @@ class ClaudeSessionControllerTest {
         // Answered in terminal, spinner appears
         screenRef.set(spinnerScreen);
         c.pollScreenState();
+        c.pollScreenState();
         assertNull(m.getActiveChoiceMenu(), "stale menu must be cleared");
 
         // New menu appears
         screenRef.set(menuScreen2);
         c.pollScreenState();
         assertNotNull(m.getActiveChoiceMenu(), "new menu must be detected after stale cleared");
+    }
+
+    // -------------------------------------------------------------------------
+    // Issue #208: half-drawn frame after the choice panel resized the terminal
+    // -------------------------------------------------------------------------
+
+    private static final String QUESTION_208 =
+            "  \u2502 (Test question 1 of 3) How should the next student be promoted?";
+
+    /** A complete AskUserQuestion dialog, or (optionCount == 1) the half-drawn frame of its redraw. */
+    private static List<String> askDialogScreen(int optionCount) {
+        String[] labels = {"Automatic (Recommended)", "Registrar approves", "Offer with deadline"};
+        List<String> lines = new ArrayList<>();
+        lines.add("\u2500".repeat(60));
+        lines.add("  Ask  Promotion   Config   Tests   Submit");
+        lines.add(QUESTION_208);
+        for (int i = 0; i < optionCount; i++) {
+            lines.add((i == 0 ? "  \u276f " : "    ") + (i + 1) + ". " + labels[i]);
+            lines.add("       Promote the student right away, variant " + (i + 1));
+        }
+        if (optionCount == labels.length) {
+            lines.add("  \u2191/\u2193 to navigate \u00b7 enter to select \u00b7 esc to cancel");
+        }
+        return lines;
+    }
+
+    @Test
+    void pollScreenStateKeepsMenuWhileRedrawIsPartial() {
+        AtomicReference<List<String>> screenRef = new AtomicReference<>(askDialogScreen(3));
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        ClaudeSessionController c = new ClaudeSessionController(m, screenRef::get);
+        c.pollScreenState();
+        ChoiceMenuModel shown = m.getActiveChoiceMenu();
+        assertNotNull(shown);
+
+        screenRef.set(askDialogScreen(1));
+        for (int i = 0; i < 4; i++) {
+            c.pollScreenState();
+            assertSame(shown, m.getActiveChoiceMenu(), "partial frame must not dismiss, poll " + i);
+        }
+        c.flushPendingPrompt();
+        assertSame(shown, m.getActiveChoiceMenu(), "partial frame must not dismiss on flush");
+    }
+
+    @Test
+    void historyAboveTheInputPromptDoesNotKeepMenuOpen() {
+        AtomicReference<List<String>> screenRef = new AtomicReference<>(askDialogScreen(3));
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        ClaudeSessionController c = new ClaudeSessionController(m, screenRef::get);
+        c.pollScreenState();
+
+        List<String> idle = new ArrayList<>(askDialogScreen(1));
+        idle.add("\u2500".repeat(60));
+        idle.add("\u276f ");
+        idle.add("\u2500".repeat(60));
+        screenRef.set(idle);
+        c.pollScreenState();
+        c.pollScreenState();
+        assertNull(m.getActiveChoiceMenu(), "a live input prompt below means the dialog is gone");
+    }
+
+    @Test
+    void scrollingPickerAfterEmptyPollIsEnumerated() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        com.pty4j.PtyProcess p = startEchoPty();
+        AtomicReference<List<String>> screenRef = new AtomicReference<>(askDialogScreen(3));
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        ClaudeSessionController c = new ClaudeSessionController(m, screenRef::get);
+        try {
+            c.simulateConnector(new io.github.nbplugins.claudecodegui.process.PtyTtyConnector(p));
+            java.util.concurrent.atomic.AtomicInteger arrows =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            c.simulatePtyWrite(bytes -> {
+                String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                if ("\u001b[B".equals(text) || "\u001b[A".equals(text)) arrows.incrementAndGet();
+            });
+            c.pollScreenState();
+
+            screenRef.set(Arrays.asList("\u25cf working"));
+            c.pollScreenState();
+
+            List<String> picker = new ArrayList<>(numberedMenuScreen("Pick an item", 1, 4));
+            picker.add(picker.size() - 2, "    \u2026 +7 items");
+            screenRef.set(picker);
+            c.pollScreenState();
+
+            long deadline = System.currentTimeMillis() + 5_000L;
+            while (arrows.get() == 0 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertTrue(arrows.get() > 0, "a new scrolling picker must be walked");
+        } finally {
+            c.stopProcess();
+            p.destroyForcibly();
+        }
+    }
+
+    @Test
+    void pollScreenStateKeepsMenuOnSingleFrameWithoutOptions() {
+        List<String> history = Arrays.asList("\u276f some earlier prompt", "\u25cf some earlier answer");
+        AtomicReference<List<String>> screenRef = new AtomicReference<>(askDialogScreen(3));
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        ClaudeSessionController c = new ClaudeSessionController(m, screenRef::get);
+        c.pollScreenState();
+
+        screenRef.set(history);
+        c.pollScreenState();
+        assertNotNull(m.getActiveChoiceMenu(), "one empty poll must not dismiss");
+
+        screenRef.set(askDialogScreen(3));
+        c.pollScreenState();
+        screenRef.set(history);
+        c.pollScreenState();
+        assertNotNull(m.getActiveChoiceMenu(), "a detected menu must reset the empty-poll count");
+
+        c.pollScreenState();
+        assertNull(m.getActiveChoiceMenu(), "two consecutive empty polls must dismiss");
+    }
+
+    @Test
+    void pollScreenStateDismissesMenuWhenCursorOptionBelongsToAnotherQuestion() {
+        AtomicReference<List<String>> screenRef = new AtomicReference<>(askDialogScreen(3));
+        ClaudeSessionModel m = new ClaudeSessionModel();
+        ClaudeSessionController c = new ClaudeSessionController(m, screenRef::get);
+        c.pollScreenState();
+
+        screenRef.set(Arrays.asList("Some other text", "\u276f 1. Automatic (Recommended)"));
+        c.pollScreenState();
+        c.pollScreenState();
+        assertNull(m.getActiveChoiceMenu(), "an echoed option must not keep the menu open");
     }
 
     // -------------------------------------------------------------------------

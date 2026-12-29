@@ -1,0 +1,6 @@
+● I'll ask the way I normally do when a change needs your input.
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Promotion   Config   Tests   Submit
+  │ (Test question 1 of 3) For the hypothetical waitlist auto-promotion change, how should the next student be promoted?
+  ❯ 1. Automatic (Recommended)
+       Promote the next eligible waitlisted student right away and email them.
