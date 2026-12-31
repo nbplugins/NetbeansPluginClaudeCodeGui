@@ -455,6 +455,35 @@ public final class ClaudeCodePreferences {
     }
 
     // -------------------------------------------------------------------------
+    // planModeEnabled
+    // -------------------------------------------------------------------------
+
+    /** Preference key: whether Claude Code's plan mode is enabled in plugin sessions. */
+    public static final String KEY_PLAN_MODE_ENABLED = "planModeEnabled";
+    /** Default: plan mode enabled. */
+    public static final boolean DEFAULT_PLAN_MODE_ENABLED = true;
+
+    /**
+     * Returns {@code true} if new sessions should have plan mode enabled.
+     *
+     * @return {@code true} if plan mode is enabled
+     */
+    public static boolean isPlanModeEnabled() {
+        return NbPreferences.forModule(ClaudeCodePreferences.class)
+                .getBoolean(KEY_PLAN_MODE_ENABLED, DEFAULT_PLAN_MODE_ENABLED);
+    }
+
+    /**
+     * Persists the plan mode setting.
+     *
+     * @param v {@code true} to enable plan mode
+     */
+    public static void setPlanModeEnabled(boolean v) {
+        NbPreferences.forModule(ClaudeCodePreferences.class)
+                .putBoolean(KEY_PLAN_MODE_ENABLED, v);
+    }
+
+    // -------------------------------------------------------------------------
     // defaultExtraCliArgs
     // -------------------------------------------------------------------------
 

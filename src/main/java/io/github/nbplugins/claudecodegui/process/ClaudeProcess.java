@@ -20,6 +20,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
@@ -273,6 +275,13 @@ public final class ClaudeProcess {
             }
         }
 
+        // Independent of the MCP server: the plan mode setting applies to every session
+        try {
+            applyPlanModeSetting(workingDir, ClaudeCodePreferences.isPlanModeEnabled());
+        } catch (IOException e) {
+            LOG.warning("Could not apply the plan mode setting: " + e.getMessage());
+        }
+
         appendSessionFlags(cmd, workingDir, env, extraCliArgs, mode, resumeSessionId);
 
         lastCommand = toShellCommand(cmd);
@@ -414,6 +423,7 @@ public final class ClaudeProcess {
         workingDir = null;
         if (dir != null) {
             try {
+                restorePlanModeSetting(dir);
                 cleanupSettingsLocalJson(dir);
             } catch (IOException e) {
                 LOG.warning("Could not clean up .claude/settings.local.json: " + e.getMessage());
@@ -617,6 +627,84 @@ public final class ClaudeProcess {
             LOG.warning("Could not merge settings JSON, using fresh: " + e.getMessage());
             return buildSettingsLocalJson(port);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // settings.local.json — plan mode
+    // -------------------------------------------------------------------------
+
+    /**
+     * Built-in Claude Code plugin that replaces plan mode: disabling it enables
+     * plan mode, and vice versa.
+     */
+    private static final String PLAN_PLUGIN = "cc-plugin-plan@builtin";
+
+    /**
+     * Value of {@value #PLAN_PLUGIN} found in each {@code settings.local.json} before
+     * the plugin changed it; empty if the key was absent.
+     */
+    private static final Map<Path, Optional<JsonNode>> ORIGINAL_PLAN_PLUGIN =
+            new ConcurrentHashMap<>();
+
+    /**
+     * Writes {@code enabledPlugins["cc-plugin-plan@builtin"]} to
+     * {@code {workingDir}/.claude/settings.local.json}: {@code false} to enable plan
+     * mode, {@code true} to disable it. The previous value is remembered for
+     * {@link #restorePlanModeSetting}.
+     *
+     * @param workingDir  the session working directory
+     * @param planEnabled whether plan mode is enabled
+     * @throws IOException if the file cannot be read, parsed or written
+     */
+    static void applyPlanModeSetting(String workingDir, boolean planEnabled) throws IOException {
+        Path cfg = Path.of(workingDir, ".claude", "settings.local.json");
+        ObjectNode root = Files.exists(cfg) ? readSettingsObject(cfg) : MAPPER.createObjectNode();
+        ObjectNode plugins = root.get("enabledPlugins") instanceof ObjectNode node
+                ? node : root.putObject("enabledPlugins");
+        ORIGINAL_PLAN_PLUGIN.putIfAbsent(cfg, Optional.ofNullable(plugins.get(PLAN_PLUGIN)));
+        plugins.put(PLAN_PLUGIN, !planEnabled);
+        Files.createDirectories(cfg.getParent());
+        Files.writeString(cfg, MAPPER.writeValueAsString(root), StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Puts back what {@link #applyPlanModeSetting} replaced. Does nothing if the
+     * setting was not applied or the file is gone; deletes the file if nothing
+     * else remains in it.
+     *
+     * @param workingDir the session working directory
+     * @throws IOException if the file cannot be read, parsed, written or deleted
+     */
+    static void restorePlanModeSetting(String workingDir) throws IOException {
+        Path cfg = Path.of(workingDir, ".claude", "settings.local.json");
+        Optional<JsonNode> original = ORIGINAL_PLAN_PLUGIN.remove(cfg);
+        if (original == null || !Files.exists(cfg)) {
+            return;
+        }
+        ObjectNode root = readSettingsObject(cfg);
+        if (!(root.get("enabledPlugins") instanceof ObjectNode plugins)) {
+            return;
+        }
+        if (original.isPresent()) {
+            plugins.set(PLAN_PLUGIN, original.get());
+        } else {
+            plugins.remove(PLAN_PLUGIN);
+            if (plugins.isEmpty()) {
+                root.remove("enabledPlugins");
+            }
+        }
+        if (root.isEmpty()) {
+            Files.delete(cfg);
+        } else {
+            Files.writeString(cfg, MAPPER.writeValueAsString(root), StandardCharsets.UTF_8);
+        }
+    }
+
+    private static ObjectNode readSettingsObject(Path cfg) throws IOException {
+        if (MAPPER.readTree(Files.readString(cfg, StandardCharsets.UTF_8)) instanceof ObjectNode root) {
+            return root;
+        }
+        throw new IOException("Not a JSON object: " + cfg);
     }
 
     // -------------------------------------------------------------------------

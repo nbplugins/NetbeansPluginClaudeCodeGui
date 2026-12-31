@@ -1166,6 +1166,10 @@ public class ClaudeSessionController {
 
         // Ensure the initial edit mode is registered so the hook can read it
         EditMode initialMode = model.getEditMode() != null ? model.getEditMode() : EditMode.DEFAULT;
+        if (initialMode == EditMode.PLAN
+                && !io.github.nbplugins.claudecodegui.settings.ClaudeCodePreferences.isPlanModeEnabled()) {
+            initialMode = EditMode.DEFAULT; // left over from the previous session
+        }
         model.setEditMode(initialMode);
 
         modelDiscoveryAttempts = 0;
