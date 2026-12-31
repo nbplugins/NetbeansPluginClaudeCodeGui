@@ -1,3 +1,6 @@
+- Improved the Markdown preview to show H4–H6 headings, horizontal rules, `~~~` code blocks, reference links and YAML front matter
+- Fixed the Markdown preview corrupting links that contain `&` and showing raw HTML from image titles as markup, failing for files in folders with `$` in their name, and not opening links to files with `%20` in the path
+- Fixed the Markdown preview gluing words together, merging paragraphs and breaking list items, not rendering code inside bold text, showing link anchors as text, and links to non-Latin headings not working
 - Fixed the choice panel repeatedly opening and closing while Claude asked a question (https://github.com/nbplugins/NetbeansPluginClaudeCodeGui/issues/208)
 - Fixed newer models (such as Sonnet 5.5 and Opus 5.5) missing from the model selector when the model list did not fit on the screen
 # 1.3.48 (2026-11-16)

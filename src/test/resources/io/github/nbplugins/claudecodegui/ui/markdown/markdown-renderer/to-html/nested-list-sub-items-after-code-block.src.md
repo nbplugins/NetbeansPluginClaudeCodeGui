@@ -10,7 +10,7 @@
     cmd2
     ```
 
-3. 
+3. Item three
 
     ```bash
     cmd3

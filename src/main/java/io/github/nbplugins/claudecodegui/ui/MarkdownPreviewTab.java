@@ -27,6 +27,8 @@ import java.util.Objects;
 import java.io.ObjectInput;
 import java.io.ObjectOutput;
 import java.net.URI;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -208,14 +210,14 @@ public class MarkdownPreviewTab extends TopComponent implements Zoomable {
         SwingUtilities.invokeLater(() -> {
             if (pane == null) return;
             if (scrollPane == null) {
-                pane.setText(html);
+                MarkdownRenderer.setHtml(pane, html);
                 return;
             }
             JViewport viewport = scrollPane.getViewport();
             Dimension viewSize = viewport.getViewSize();
             double relY = viewSize.height > 0
                     ? (double) viewport.getViewPosition().y / viewSize.height : 0.0;
-            pane.setText(html);
+            MarkdownRenderer.setHtml(pane, html);
             SwingUtilities.invokeLater(() -> {
                 Dimension newSize = viewport.getViewSize();
                 int newY = (int) (relY * newSize.height);
@@ -457,15 +459,25 @@ public class MarkdownPreviewTab extends TopComponent implements Zoomable {
         File parent = filePath != null ? new File(filePath).getParentFile() : null;
         if (parent == null) return null;
         File resolved = new File(parent, href);
+        if (!resolved.exists()) resolved = new File(parent, percentDecode(href));
         if (!resolved.exists()) return null;
         String lower = resolved.getName().toLowerCase();
         if (!lower.endsWith(".md") && !lower.endsWith(".markdown")) return null;
         return resolved;
     }
 
+    /** Decodes {@code %20} and the like; returns {@code href} if it is not valid encoding. */
+    private static String percentDecode(String href) {
+        try {
+            return URLDecoder.decode(href.replace("+", "%2B"), StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            return href;
+        }
+    }
+
     void openLinkInSameTab(String href) {
         if (href != null && href.startsWith("#")) {
-            navigateToAnchor(href.substring(1));
+            navigateToAnchor(percentDecode(href.substring(1)));
             return;
         }
         File resolved = resolveLink(href);
@@ -548,9 +560,9 @@ public class MarkdownPreviewTab extends TopComponent implements Zoomable {
         ss.addRule("h1    { font-size: " + (16 + d) + "pt; }");
         ss.addRule("h2    { font-size: " + (14 + d) + "pt; }");
         ss.addRule("h3    { font-size: " + (13 + d) + "pt; }");
+        ss.addRule("h4, h5, h6 { font-size: " + (13 + d) + "pt; }");
         ss.addRule(".info { font-size: " + (11 + d) + "pt; }");
-        String text = pane.getText();
-        pane.setText(text);
+        MarkdownRenderer.reapplyHtml(pane);
     }
 
     JPopupMenu buildContextMenu() {

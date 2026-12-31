@@ -115,6 +115,24 @@ class MarkdownPreviewTabTest {
     }
 
     @Test
+    void resolveLinkDecodesPercentEncodedPath() throws Exception {
+        new File(tempDir, "my file+1.md").createNewFile();
+        MarkdownPreviewTab tab = new MarkdownPreviewTab();
+        tab.setFilePathForTest(new File(tempDir, "index.md").getAbsolutePath());
+        assertNotNull(tab.resolveLink("my%20file+1.md"));
+        assertNull(tab.resolveLink("100%.md"));
+    }
+
+    @Test
+    void percentEncodedAnchorIsDecoded() {
+        MarkdownPreviewTab tab = new MarkdownPreviewTab();
+        tab.setFilePathForTest("/file.md");
+        tab.setPaneForTest(new JEditorPane());
+        tab.openLinkInSameTab("#%D0%B8%D0%BC%D1%8F");
+        assertEquals("имя", tab.historyAnchors.get(tab.historyAnchors.size() - 1));
+    }
+
+    @Test
     void canGoBackFalseInitially() {
         MarkdownPreviewTab tab = new MarkdownPreviewTab();
         tab.historyPaths.add("/some/file.md");
