@@ -2988,6 +2988,9 @@ public class ClaudeSessionController {
     private void onProcessExited(long generation) {
         synchronized (processOwnershipLock) {
             if (generation != processGeneration) return;
+            if (claudeProcess != null) {
+                claudeProcess.releasePlanModeSetting();
+            }
             // The tab stays open after Claude quits on its own, and Save &
             // Switch can still rename the conversation that was on screen. The
             // claims are about to be released, so the conversations they held

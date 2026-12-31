@@ -18,10 +18,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
@@ -277,7 +278,7 @@ public final class ClaudeProcess {
 
         // Independent of the MCP server: the plan mode setting applies to every session
         try {
-            applyPlanModeSetting(workingDir, ClaudeCodePreferences.isPlanModeEnabled());
+            applyPlanModeSetting(workingDir, ClaudeCodePreferences.isPlanModeEnabled(), this);
         } catch (IOException e) {
             LOG.warning("Could not apply the plan mode setting: " + e.getMessage());
         }
@@ -423,7 +424,7 @@ public final class ClaudeProcess {
         workingDir = null;
         if (dir != null) {
             try {
-                restorePlanModeSetting(dir);
+                restorePlanModeSetting(dir, this);
                 cleanupSettingsLocalJson(dir);
             } catch (IOException e) {
                 LOG.warning("Could not clean up .claude/settings.local.json: " + e.getMessage());
@@ -639,54 +640,72 @@ public final class ClaudeProcess {
      */
     private static final String PLAN_PLUGIN = "cc-plugin-plan@builtin";
 
-    /**
-     * Value of {@value #PLAN_PLUGIN} found in each {@code settings.local.json} before
-     * the plugin changed it; empty if the key was absent.
-     */
-    private static final Map<Path, Optional<JsonNode>> ORIGINAL_PLAN_PLUGIN =
-            new ConcurrentHashMap<>();
+    /** The plan plugin override of one {@code settings.local.json}. */
+    private static final class PlanOverride {
+        /** Value found before the plugin changed it; empty if the key was absent. */
+        private final Optional<JsonNode> original;
+        /** Sessions that still need the override. */
+        private final Set<Object> owners = new HashSet<>();
+
+        private PlanOverride(Optional<JsonNode> original) {
+            this.original = original;
+        }
+    }
+
+    /** Guarded by {@code ClaudeProcess.class}. */
+    private static final Map<Path, PlanOverride> PLAN_OVERRIDES = new HashMap<>();
 
     /**
      * Writes {@code enabledPlugins["cc-plugin-plan@builtin"]} to
      * {@code {workingDir}/.claude/settings.local.json}: {@code false} to enable plan
-     * mode, {@code true} to disable it. The previous value is remembered for
-     * {@link #restorePlanModeSetting}.
+     * mode, {@code true} to disable it. The value that was there before the first
+     * session changed it is remembered for {@link #restorePlanModeSetting}.
      *
      * @param workingDir  the session working directory
      * @param planEnabled whether plan mode is enabled
+     * @param owner       the session that needs the override
      * @throws IOException if the file cannot be read, parsed or written
      */
-    static void applyPlanModeSetting(String workingDir, boolean planEnabled) throws IOException {
+    static synchronized void applyPlanModeSetting(String workingDir, boolean planEnabled,
+                                                  Object owner) throws IOException {
         Path cfg = Path.of(workingDir, ".claude", "settings.local.json");
         ObjectNode root = Files.exists(cfg) ? readSettingsObject(cfg) : MAPPER.createObjectNode();
         ObjectNode plugins = root.get("enabledPlugins") instanceof ObjectNode node
                 ? node : root.putObject("enabledPlugins");
-        ORIGINAL_PLAN_PLUGIN.putIfAbsent(cfg, Optional.ofNullable(plugins.get(PLAN_PLUGIN)));
+        Optional<JsonNode> current = Optional.ofNullable(plugins.get(PLAN_PLUGIN));
         plugins.put(PLAN_PLUGIN, !planEnabled);
         Files.createDirectories(cfg.getParent());
         Files.writeString(cfg, MAPPER.writeValueAsString(root), StandardCharsets.UTF_8);
+        PLAN_OVERRIDES.computeIfAbsent(cfg, k -> new PlanOverride(current)).owners.add(owner);
     }
 
     /**
-     * Puts back what {@link #applyPlanModeSetting} replaced. Does nothing if the
-     * setting was not applied or the file is gone; deletes the file if nothing
-     * else remains in it.
+     * Releases {@code owner}'s claim on the override; the last release puts back
+     * what {@link #applyPlanModeSetting} replaced. Does nothing if {@code owner}
+     * holds no claim or the file is gone; deletes the file if nothing else
+     * remains in it.
      *
      * @param workingDir the session working directory
+     * @param owner      the session that no longer needs the override
      * @throws IOException if the file cannot be read, parsed, written or deleted
      */
-    static void restorePlanModeSetting(String workingDir) throws IOException {
+    static synchronized void restorePlanModeSetting(String workingDir, Object owner)
+            throws IOException {
         Path cfg = Path.of(workingDir, ".claude", "settings.local.json");
-        Optional<JsonNode> original = ORIGINAL_PLAN_PLUGIN.remove(cfg);
-        if (original == null || !Files.exists(cfg)) {
+        PlanOverride override = PLAN_OVERRIDES.get(cfg);
+        if (override == null || !override.owners.remove(owner) || !override.owners.isEmpty()) {
+            return;
+        }
+        PLAN_OVERRIDES.remove(cfg);
+        if (!Files.exists(cfg)) {
             return;
         }
         ObjectNode root = readSettingsObject(cfg);
         if (!(root.get("enabledPlugins") instanceof ObjectNode plugins)) {
             return;
         }
-        if (original.isPresent()) {
-            plugins.set(PLAN_PLUGIN, original.get());
+        if (override.original.isPresent()) {
+            plugins.set(PLAN_PLUGIN, override.original.get());
         } else {
             plugins.remove(PLAN_PLUGIN);
             if (plugins.isEmpty()) {
@@ -697,6 +716,22 @@ public final class ClaudeProcess {
             Files.delete(cfg);
         } else {
             Files.writeString(cfg, MAPPER.writeValueAsString(root), StandardCharsets.UTF_8);
+        }
+    }
+
+    /**
+     * Releases this session's plan mode override without the rest of the cleanup
+     * done by {@link #stop()}; for a process that exited on its own.
+     */
+    public void releasePlanModeSetting() {
+        String dir = workingDir;
+        if (dir == null) {
+            return;
+        }
+        try {
+            restorePlanModeSetting(dir, this);
+        } catch (IOException e) {
+            LOG.warning("Could not restore the plan mode setting: " + e.getMessage());
         }
     }
 
