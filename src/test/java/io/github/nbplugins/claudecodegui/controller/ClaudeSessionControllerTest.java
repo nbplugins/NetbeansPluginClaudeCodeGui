@@ -4168,6 +4168,15 @@ class ClaudeSessionControllerTest {
     }
 
     @Test
+    void initialEditMode_dropsPlanOnlyWhenDisabled() {
+        assertEquals(EditMode.DEFAULT, ClaudeSessionController.initialEditMode(null, true));
+        assertEquals(EditMode.PLAN, ClaudeSessionController.initialEditMode(EditMode.PLAN, true));
+        assertEquals(EditMode.DEFAULT, ClaudeSessionController.initialEditMode(EditMode.PLAN, false));
+        assertEquals(EditMode.ACCEPT_EDITS,
+                ClaudeSessionController.initialEditMode(EditMode.ACCEPT_EDITS, false));
+    }
+
+    @Test
     void processExit_restoresThePlanModeSetting() throws Exception {
         java.nio.file.Path work = java.nio.file.Files.createDirectories(tmpDir.resolve("project"));
         controller.simulateProcessNotRunning();

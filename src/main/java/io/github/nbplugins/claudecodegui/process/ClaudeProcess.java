@@ -1,5 +1,6 @@
 package io.github.nbplugins.claudecodegui.process;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -283,6 +284,21 @@ public final class ClaudeProcess {
             LOG.warning("Could not apply the plan mode setting: " + e.getMessage());
         }
 
+        boolean started = false;
+        try {
+            PtyProcess process = launch(cmd, env, workingDir, extraCliArgs, mode, resumeSessionId);
+            started = true;
+            return process;
+        } finally {
+            if (!started) {
+                releasePlanModeSetting(); // no process, so no exit will release it
+            }
+        }
+    }
+
+    private PtyProcess launch(List<String> cmd, Map<String, String> env, String workingDir,
+                              String extraCliArgs, SessionMode mode, String resumeSessionId)
+            throws IOException {
         appendSessionFlags(cmd, workingDir, env, extraCliArgs, mode, resumeSessionId);
 
         lastCommand = toShellCommand(cmd);
@@ -425,6 +441,10 @@ public final class ClaudeProcess {
         if (dir != null) {
             try {
                 restorePlanModeSetting(dir, this);
+            } catch (IOException e) {
+                LOG.warning("Could not restore the plan mode setting: " + e.getMessage());
+            }
+            try {
                 cleanupSettingsLocalJson(dir);
             } catch (IOException e) {
                 LOG.warning("Could not clean up .claude/settings.local.json: " + e.getMessage());
@@ -483,7 +503,7 @@ public final class ClaudeProcess {
      * @param port       the port the MCP SSE server is listening on
      * @throws IOException if the file cannot be written
      */
-    static void writeSettingsLocalJson(String workingDir, int port, ClaudeProfile profile) throws IOException {
+    static synchronized void writeSettingsLocalJson(String workingDir, int port, ClaudeProfile profile) throws IOException {
         Path claudeDir = Path.of(workingDir, ".claude");
         Files.createDirectories(claudeDir);
         Path cfg = claudeDir.resolve("settings.local.json");
@@ -642,24 +662,31 @@ public final class ClaudeProcess {
 
     /** The plan plugin override of one {@code settings.local.json}. */
     private static final class PlanOverride {
-        /** Value found before the plugin changed it; empty if the key was absent. */
-        private final Optional<JsonNode> original;
+        /** Value to put back; empty if the key was absent. */
+        private Optional<JsonNode> original;
+        /** Value the plugin wrote last. */
+        private boolean written;
         /** Sessions that still need the override. */
         private final Set<Object> owners = new HashSet<>();
 
-        private PlanOverride(Optional<JsonNode> original) {
+        private PlanOverride(Optional<JsonNode> original, boolean written) {
             this.original = original;
+            this.written = written;
         }
     }
 
-    /** Guarded by {@code ClaudeProcess.class}. */
+    /**
+     * Overrides of this IDE run, guarded by {@code ClaudeProcess.class}. Each one is
+     * also stored in the preferences until it is undone, see {@link #storePlanOverride}.
+     */
     private static final Map<Path, PlanOverride> PLAN_OVERRIDES = new HashMap<>();
 
     /**
      * Writes {@code enabledPlugins["cc-plugin-plan@builtin"]} to
      * {@code {workingDir}/.claude/settings.local.json}: {@code false} to enable plan
-     * mode, {@code true} to disable it. The value that was there before the first
-     * session changed it is remembered for {@link #restorePlanModeSetting}.
+     * mode, {@code true} to disable it. The user's own value is remembered for
+     * {@link #restorePlanModeSetting}: if the file still holds what the plugin wrote
+     * earlier, even in a previous IDE run, the value remembered then is kept.
      *
      * @param workingDir  the session working directory
      * @param planEnabled whether plan mode is enabled
@@ -668,55 +695,128 @@ public final class ClaudeProcess {
      */
     static synchronized void applyPlanModeSetting(String workingDir, boolean planEnabled,
                                                   Object owner) throws IOException {
-        Path cfg = Path.of(workingDir, ".claude", "settings.local.json");
+        Path cfg = planSettingsPath(workingDir);
         ObjectNode root = Files.exists(cfg) ? readSettingsObject(cfg) : MAPPER.createObjectNode();
         ObjectNode plugins = root.get("enabledPlugins") instanceof ObjectNode node
                 ? node : root.putObject("enabledPlugins");
         Optional<JsonNode> current = Optional.ofNullable(plugins.get(PLAN_PLUGIN));
-        plugins.put(PLAN_PLUGIN, !planEnabled);
-        Files.createDirectories(cfg.getParent());
-        Files.writeString(cfg, MAPPER.writeValueAsString(root), StandardCharsets.UTF_8);
-        PLAN_OVERRIDES.computeIfAbsent(cfg, k -> new PlanOverride(current)).owners.add(owner);
+
+        PlanOverride known = PLAN_OVERRIDES.get(cfg);
+        PlanOverride earlier = known != null ? known : loadPlanOverride(cfg);
+        Optional<JsonNode> original = earlier != null && isValue(current, earlier.written)
+                ? earlier.original : current;
+        PlanOverride override = known != null ? known : new PlanOverride(original, !planEnabled);
+
+        String key = planRecordKey(cfg);
+        String previousRecord = ClaudeCodePreferences.getPlanOverrideRecord(key);
+        // Stored before the file is written, in case the IDE dies in between
+        storePlanOverride(cfg, new PlanOverride(original, !planEnabled));
+        try {
+            plugins.put(PLAN_PLUGIN, !planEnabled);
+            Files.createDirectories(cfg.getParent());
+            Files.writeString(cfg, MAPPER.writeValueAsString(root), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            // The file still holds what the previous record describes
+            ClaudeCodePreferences.setPlanOverrideRecord(key, previousRecord);
+            throw e;
+        }
+        override.original = original;
+        override.written = !planEnabled;
+        override.owners.add(owner);
+        PLAN_OVERRIDES.put(cfg, override);
     }
 
     /**
      * Releases {@code owner}'s claim on the override; the last release puts back
-     * what {@link #applyPlanModeSetting} replaced. Does nothing if {@code owner}
-     * holds no claim or the file is gone; deletes the file if nothing else
-     * remains in it.
+     * what {@link #applyPlanModeSetting} replaced, unless the value was changed by
+     * someone else meanwhile. Does nothing if {@code owner} holds no claim.
+     * Deletes the file if nothing else remains in it.
      *
      * @param workingDir the session working directory
      * @param owner      the session that no longer needs the override
-     * @throws IOException if the file cannot be read, parsed, written or deleted
+     * @throws IOException if the file cannot be read, parsed, written or deleted;
+     *         the remembered value is then kept
      */
     static synchronized void restorePlanModeSetting(String workingDir, Object owner)
             throws IOException {
-        Path cfg = Path.of(workingDir, ".claude", "settings.local.json");
+        Path cfg = planSettingsPath(workingDir);
         PlanOverride override = PLAN_OVERRIDES.get(cfg);
         if (override == null || !override.owners.remove(owner) || !override.owners.isEmpty()) {
             return;
         }
-        PLAN_OVERRIDES.remove(cfg);
-        if (!Files.exists(cfg)) {
-            return;
-        }
-        ObjectNode root = readSettingsObject(cfg);
-        if (!(root.get("enabledPlugins") instanceof ObjectNode plugins)) {
-            return;
-        }
-        if (override.original.isPresent()) {
-            plugins.set(PLAN_PLUGIN, override.original.get());
-        } else {
-            plugins.remove(PLAN_PLUGIN);
-            if (plugins.isEmpty()) {
-                root.remove("enabledPlugins");
+        undoPlanOverride(cfg, override);
+    }
+
+    /** Undoes every override still in place; for IDE shutdown, when sessions are not stopped. */
+    public static synchronized void restoreAllPlanModeSettings() {
+        for (Map.Entry<Path, PlanOverride> entry : new ArrayList<>(PLAN_OVERRIDES.entrySet())) {
+            try {
+                undoPlanOverride(entry.getKey(), entry.getValue());
+            } catch (IOException e) {
+                LOG.warning("Could not restore the plan mode setting: " + e.getMessage());
             }
         }
-        if (root.isEmpty()) {
-            Files.delete(cfg);
-        } else {
-            Files.writeString(cfg, MAPPER.writeValueAsString(root), StandardCharsets.UTF_8);
+    }
+
+    /** Package-private for tests: drops the in-memory state, as an IDE crash would. */
+    static synchronized void forgetPlanModeSettings() {
+        PLAN_OVERRIDES.clear();
+    }
+
+    private static void undoPlanOverride(Path cfg, PlanOverride override) throws IOException {
+        if (Files.exists(cfg)) {
+            ObjectNode root = readSettingsObject(cfg);
+            if (root.get("enabledPlugins") instanceof ObjectNode plugins
+                    && isValue(Optional.ofNullable(plugins.get(PLAN_PLUGIN)), override.written)) {
+                if (override.original.isPresent()) {
+                    plugins.set(PLAN_PLUGIN, override.original.get());
+                } else {
+                    plugins.remove(PLAN_PLUGIN);
+                    if (plugins.isEmpty()) {
+                        root.remove("enabledPlugins");
+                    }
+                }
+                if (root.isEmpty()) {
+                    Files.delete(cfg);
+                } else {
+                    Files.writeString(cfg, MAPPER.writeValueAsString(root), StandardCharsets.UTF_8);
+                }
+            }
         }
+        PLAN_OVERRIDES.remove(cfg);
+        ClaudeCodePreferences.setPlanOverrideRecord(planRecordKey(cfg), null);
+    }
+
+    private static boolean isValue(Optional<JsonNode> node, boolean value) {
+        return node.isPresent() && node.get().isBoolean() && node.get().asBoolean() == value;
+    }
+
+    private static void storePlanOverride(Path cfg, PlanOverride override) throws IOException {
+        ObjectNode record = MAPPER.createObjectNode().put("written", override.written);
+        override.original.ifPresent(value -> record.set("original", value));
+        ClaudeCodePreferences.setPlanOverrideRecord(planRecordKey(cfg),
+                MAPPER.writeValueAsString(record));
+    }
+
+    private static PlanOverride loadPlanOverride(Path cfg) {
+        String record = ClaudeCodePreferences.getPlanOverrideRecord(planRecordKey(cfg));
+        if (record == null) {
+            return null;
+        }
+        JsonNode node;
+        try {
+            node = MAPPER.readTree(record);
+        } catch (JsonProcessingException e) {
+            LOG.warning("Ignoring a damaged plan mode record for " + cfg + ": " + e.getMessage());
+            return null; // the next store overwrites it
+        }
+        return new PlanOverride(Optional.ofNullable(node.get("original")),
+                node.path("written").asBoolean());
+    }
+
+    /** A preference key for {@code cfg}: paths can exceed the key length limit. */
+    private static String planRecordKey(Path cfg) {
+        return UUID.nameUUIDFromBytes(cfg.toString().getBytes(StandardCharsets.UTF_8)).toString();
     }
 
     /**
@@ -733,6 +833,20 @@ public final class ClaudeProcess {
         } catch (IOException e) {
             LOG.warning("Could not restore the plan mode setting: " + e.getMessage());
         }
+    }
+
+    /**
+     * Returns the settings file of {@code workingDir} under one identity, however
+     * the directory is spelled, so that all its sessions share one override.
+     */
+    private static Path planSettingsPath(String workingDir) {
+        Path dir = Path.of(workingDir);
+        try {
+            dir = dir.toRealPath();
+        } catch (IOException e) {
+            dir = dir.toAbsolutePath().normalize();
+        }
+        return dir.resolve(".claude").resolve("settings.local.json");
     }
 
     private static ObjectNode readSettingsObject(Path cfg) throws IOException {
@@ -760,7 +874,7 @@ public final class ClaudeProcess {
      * @param workingDir the session working directory
      * @throws IOException if the file cannot be read, written, or deleted
      */
-    static void cleanupSettingsLocalJson(String workingDir) throws IOException {
+    static synchronized void cleanupSettingsLocalJson(String workingDir) throws IOException {
         Path cfg = Path.of(workingDir, ".claude", "settings.local.json");
         if (!Files.exists(cfg)) {
             return;

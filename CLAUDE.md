@@ -136,7 +136,7 @@ net loss of capability — do not pursue it.
    }
    ```
    On session stop, the plugin removes its own keys; if the file becomes empty it is deleted.
-   It also sets `enabledPlugins["cc-plugin-plan@builtin"]` there (`false` when plan mode is enabled, `true` when disabled), even if the MCP server is not running; the previous value is restored when the last session using that directory stops or its process exits.
+   It also sets `enabledPlugins["cc-plugin-plan@builtin"]` there (`false` when plan mode is enabled, `true` when disabled), even if the MCP server is not running; the previous value is restored when the last session using that directory stops or its process exits, or the IDE closes, unless someone else changed it meanwhile. Until then it is also recorded in NbPreferences (node `planOverrides`), so a value left behind by an IDE crash is recognised by the next session in that directory.
 3. Appends session flags based on `SessionMode`: `--continue` for CONTINUE_LAST, `--resume <id>` for RESUME_SPECIFIC, nothing for NEW.
 4. Launches `claude` (no `--print`, `TERM=xterm-256color`) via `pty4j` `PtyProcessBuilder`.
 5. `PtyTtyConnector` bridges the PTY master to JediTerm's `TtyConnector`. The full Claude TUI renders natively.

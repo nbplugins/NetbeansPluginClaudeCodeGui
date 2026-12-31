@@ -6,6 +6,8 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.logging.Logger;
+import java.util.prefs.BackingStoreException;
+import java.util.prefs.Preferences;
 import org.openide.modules.Places;
 import org.openide.util.NbPreferences;
 
@@ -878,5 +880,41 @@ public final class ClaudeCodePreferences {
         return ENTER.equals(value) || SHIFT_ENTER.equals(value)
                 || CTRL_ENTER.equals(value) || ALT_ENTER.equals(value)
                 ? value : fallback;
+    }
+
+    private static final String PLAN_OVERRIDES_NODE = "planOverrides";
+
+    /**
+     * Returns the stored record of a plan plugin override that has not been undone yet.
+     *
+     * @param key identifier of the settings file, at most 80 characters
+     * @return the record, or {@code null} if there is none
+     */
+    public static String getPlanOverrideRecord(String key) {
+        return NbPreferences.forModule(ClaudeCodePreferences.class)
+                .node(PLAN_OVERRIDES_NODE).get(key, null);
+    }
+
+    /**
+     * Stores or removes the record of a plan plugin override and writes it to disk,
+     * so that it survives a crash or an IDE restart.
+     *
+     * @param key    identifier of the settings file, at most 80 characters
+     * @param record the record, or {@code null} to remove it
+     */
+    public static void setPlanOverrideRecord(String key, String record) {
+        Preferences node = NbPreferences.forModule(ClaudeCodePreferences.class)
+                .node(PLAN_OVERRIDES_NODE);
+        if (record == null) {
+            node.remove(key);
+        } else {
+            node.put(key, record);
+        }
+        try {
+            node.flush();
+        } catch (BackingStoreException e) {
+            Logger.getLogger(ClaudeCodePreferences.class.getName())
+                    .warning("Could not save the plan mode override record: " + e.getMessage());
+        }
     }
 }

@@ -1165,12 +1165,8 @@ public class ClaudeSessionController {
         widget.start();
 
         // Ensure the initial edit mode is registered so the hook can read it
-        EditMode initialMode = model.getEditMode() != null ? model.getEditMode() : EditMode.DEFAULT;
-        if (initialMode == EditMode.PLAN
-                && !io.github.nbplugins.claudecodegui.settings.ClaudeCodePreferences.isPlanModeEnabled()) {
-            initialMode = EditMode.DEFAULT; // left over from the previous session
-        }
-        model.setEditMode(initialMode);
+        model.setEditMode(initialEditMode(model.getEditMode(),
+                io.github.nbplugins.claudecodegui.settings.ClaudeCodePreferences.isPlanModeEnabled()));
 
         modelDiscoveryAttempts = 0;
         discoveryForeignRejections = 0;
@@ -2976,6 +2972,17 @@ public class ClaudeSessionController {
     private boolean isProcessLive() {
         ClaudeProcess cp = claudeProcess;
         return cp == null || cp.isRunning();
+    }
+
+    /**
+     * The edit mode a new run starts with: the model's, except that a plan mode
+     * left over from the previous session is dropped when plan mode is disabled.
+     */
+    static EditMode initialEditMode(EditMode current, boolean planEnabled) {
+        if (current == null || (current == EditMode.PLAN && !planEnabled)) {
+            return EditMode.DEFAULT;
+        }
+        return current;
     }
 
     /**
