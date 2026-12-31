@@ -1,12 +1,33 @@
 package io.github.nbplugins.claudecodegui.ui.markdown;
 
+import com.vladsch.flexmark.ast.FencedCodeBlock;
+import com.vladsch.flexmark.ast.Heading;
+import com.vladsch.flexmark.ast.HtmlBlock;
+import com.vladsch.flexmark.ast.HtmlInline;
+import com.vladsch.flexmark.ast.IndentedCodeBlock;
+import com.vladsch.flexmark.ast.Paragraph;
+import com.vladsch.flexmark.ast.Reference;
+import com.vladsch.flexmark.ext.tables.TablesExtension;
+import com.vladsch.flexmark.html.HtmlRenderer;
+import com.vladsch.flexmark.html.HtmlWriter;
+import com.vladsch.flexmark.html.renderer.NodeRenderer;
+import com.vladsch.flexmark.html.renderer.NodeRenderingHandler;
+import com.vladsch.flexmark.parser.Parser;
+import com.vladsch.flexmark.util.ast.Node;
+import com.vladsch.flexmark.util.ast.TextCollectingVisitor;
+import com.vladsch.flexmark.util.data.MutableDataSet;
+import com.vladsch.flexmark.util.sequence.BasedSequence;
+import io.github.nbplugins.claudecodegui.ui.common.BasicTextContextMenu;
 import java.awt.Color;
-import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import io.github.nbplugins.claudecodegui.ui.common.BasicTextContextMenu;
 import javax.swing.JEditorPane;
 import javax.swing.UIManager;
 import javax.swing.text.html.HTMLDocument;
@@ -17,35 +38,61 @@ import javax.swing.text.html.StyleSheet;
  * Converts markdown-formatted text to HTML and appends it into a
  * {@link JEditorPane} backed by an {@link HTMLEditorKit}.
  *
- * <p>Supported markdown constructs:
- * <ul>
- *   <li>Fenced code blocks ({@code ```...```})</li>
- *   <li>Inline code ({@code `...`})</li>
- *   <li>Bold ({@code **...**}), italic ({@code *...*}),
- *       bold-italic ({@code ***...***})</li>
- *   <li>ATX headings ({@code #}, {@code ##}, {@code ###})</li>
- *   <li>Unordered list items ({@code - item}, {@code * item})</li>
- *   <li>Ordered list items ({@code 1. item})</li>
- *   <li>Blockquotes ({@code > text})</li>
- *   <li>Pipe tables ({@code | Col | Col |})</li>
- * </ul>
+ * <p>Markdown is parsed as CommonMark, with pipe tables, by the flexmark library
+ * shipped with NetBeans. The HTML output is adjusted to what Swing's HTML 3.2
+ * support can display. Raw HTML is shown as text, except empty link anchors.
+ * A YAML front matter block is shown as code.
  *
  * <p>All public methods must be called on the Event Dispatch Thread.
  */
 public final class MarkdownRenderer {
 
+    private static final Logger LOG = Logger.getLogger(MarkdownRenderer.class.getName());
+
+    /** Client property of a pane holding the HTML last set by {@link #setHtml}. */
+    private static final String HTML_PROPERTY = "markdown.html";
+
+    /** The start of a YAML mapping entry: a plain or quoted key and its colon. */
+    private static final Pattern YAML_KEY = Pattern.compile(
+            "(?:\"[^\"]*\"|'[^']*'|[\\p{L}_][\\p{L}\\p{M}\\p{N}_.-]*)[ \\t]*:(?:[ \\t].*)?");
+
     // -------------------------------------------------------------------------
-    // patterns for inline formatting
+    // parser and renderer
     // -------------------------------------------------------------------------
 
-    private static final Pattern INLINE = Pattern.compile(
-            "\\*\\*\\*(.+?)\\*\\*\\*"    // group 1: bold-italic
-            + "|\\*\\*(.+?)\\*\\*"       // group 2: bold
-            + "|\\*([^*\\n]+)\\*"        // group 3: italic
-            + "|`([^`]+)`"               // group 4: inline code
-            + "|!\\[([^\\]]*)\\]\\(([^)]+)\\)"  // group 5: image alt, group 6: image src
-            + "|\\[([^\\]]+)\\]\\(([^)]+)\\)",  // group 7: link text, group 8: link url
-            Pattern.DOTALL);
+    /** One empty anchor element, e.g. {@code <a id="x"></a>}; group 1 is its name. */
+    private static final Pattern EMPTY_ANCHOR = Pattern.compile(
+            "<a\\s+(?:id|name)\\s*=\\s*\"([^\"<>]*)\"\\s*(?:/>|>\\s*</a\\s*>)");
+
+    /** An opening anchor tag carrying only a name; group 1 is the name. */
+    private static final Pattern ANCHOR_OPEN = Pattern.compile(
+            "<a\\s+(?:id|name)\\s*=\\s*\"([^\"<>]*)\"\\s*>");
+
+    private static final Pattern ANCHOR_CLOSE = Pattern.compile("</a\\s*>");
+
+    /** The line under a table header, e.g. {@code |---|:-:|}. */
+    private static final Pattern TABLE_SEPARATOR =
+            Pattern.compile("\\|(?:\\s*+:?+-++:?+\\s*+\\|)++");
+
+    /** Limits the time spent on a long chain of places to adjust. */
+    private static final int MAX_ADJUST_PASSES = 10;
+
+    private static final MutableDataSet OPTIONS = new MutableDataSet()
+            .set(Parser.EXTENSIONS, List.of(TablesExtension.create()))
+            .set(TablesExtension.COLUMN_SPANS, false)
+            .set(TablesExtension.MIN_SEPARATOR_DASHES, 1)
+            .set(TablesExtension.APPEND_MISSING_COLUMNS, true)
+            // Extra cells are kept, not discarded.
+            .set(TablesExtension.DISCARD_EXTRA_COLUMNS, false)
+            .set(TablesExtension.WITH_CAPTION, false)
+            .set(Parser.SPACE_IN_LINK_URLS, true)
+            .set(HtmlRenderer.ESCAPE_HTML, true);
+
+    private static final Parser PARSER = Parser.builder(OPTIONS).build();
+
+    private static final HtmlRenderer RENDERER = HtmlRenderer.builder(OPTIONS)
+            .nodeRendererFactory(options -> new SwingNodeRenderer())
+            .build();
 
     // -------------------------------------------------------------------------
     // factory
@@ -62,7 +109,7 @@ public final class MarkdownRenderer {
      */
     public static JEditorPane createOutputPane(String html) {
         JEditorPane pane = createOutputPane();
-        pane.setText(html);
+        setHtml(pane, html);
         return pane;
     }
 
@@ -76,8 +123,32 @@ public final class MarkdownRenderer {
      */
     public static JEditorPane createOutputPane(String html, String baseDirPath) {
         JEditorPane pane = createOutputPane();
-        pane.setText(resolveImagePaths(html, baseDirPath));
+        setHtml(pane, resolveImagePaths(html, baseDirPath));
         return pane;
+    }
+
+    /**
+     * Shows {@code html} in the pane and remembers it for {@link #reapplyHtml}.
+     *
+     * @param pane the target pane (must be called on EDT)
+     * @param html the HTML to show
+     */
+    public static void setHtml(JEditorPane pane, String html) {
+        pane.putClientProperty(HTML_PROPERTY, html);
+        pane.setText(html);
+    }
+
+    /**
+     * Loads the pane's HTML again, so that changed style rules take effect. The
+     * remembered source is used because {@link JEditorPane#getText()} writes
+     * attribute values unescaped, which corrupts links and turns text into markup.
+     * Content appended to the pane after {@link #setHtml} is not restored.
+     *
+     * @param pane a pane filled by {@link #setHtml} (must be called on EDT)
+     */
+    public static void reapplyHtml(JEditorPane pane) {
+        Object html = pane.getClientProperty(HTML_PROPERTY);
+        pane.setText(html != null ? (String) html : pane.getText());
     }
 
     /**
@@ -95,7 +166,7 @@ public final class MarkdownRenderer {
         String base = baseDirPath.replace("\\", "/");
         return html.replaceAll(
                 "src=\"(?!https?://|file://|data:)([^\"]+)\"",
-                "src=\"file://" + base + "/$1\"");
+                "src=\"file://" + Matcher.quoteReplacement(base) + "/$1\"");
     }
 
     /**
@@ -141,6 +212,7 @@ public final class MarkdownRenderer {
         ss.addRule("h1 { font-size: 16pt; margin: 6px 0 2px; }");
         ss.addRule("h2 { font-size: 14pt; margin: 6px 0 2px; }");
         ss.addRule("h3 { font-size: 13pt; margin: 4px 0 2px; }");
+        ss.addRule("h4, h5, h6 { font-size: 13pt; margin: 4px 0 2px; }");
         ss.addRule(".user-label { color: " + userCol + "; font-weight: bold; }");
         ss.addRule(".info  { color: " + infoCol + "; font-size: 11pt; }");
         ss.addRule("a { cursor: pointer; color: " + linkCol + "; }");
@@ -226,333 +298,137 @@ public final class MarkdownRenderer {
      * @return the corresponding HTML fragment (no {@code <html>/<body>} wrapper)
      */
     public static String toHtml(String markdown) {
-        StringBuilder html = new StringBuilder();
-        String[] parts = markdown.split("```[^\\n]*\\n", -1);
-        boolean continueList = false;
-        List<Boolean> savedTypeStack = null;
-        List<Integer> savedIndentStack = null;
-        int savedOwnerIndent = -1;
-        for (int i = 0; i < parts.length; i++) {
-            if (i % 2 == 0) {
-                String seg = parts[i];
-                if (i > 0 && seg.startsWith("```")) {
-                    seg = seg.substring(3);
-                }
-                if (continueList) {
-                    String[] contLines = seg.split("\n", -1);
-                    // Skip only blank lines to find the first non-blank content.
-                    int firstIdx = 0;
-                    while (firstIdx < contLines.length && contLines[firstIdx].isBlank()) {
-                        firstIdx++;
-                    }
-                    int subListEnd = firstIdx;
-                    if (firstIdx < contLines.length
-                            && leadingSpaces(contLines[firstIdx]) > savedOwnerIndent) {
-                        // Sub-items belong inside the currently open <li> — render them there.
-                        subListEnd = renderNestedList(contLines, firstIdx, html);
-                    }
-                    // Close the owner item now that its content (code block + any sub-list) is done.
-                    html.append("</li>");
-                    // Render remaining lines using the saved outer context so that items at
-                    // different indent levels (siblings vs. outer) are placed correctly.
-                    int listEnd = renderNestedList(contLines, subListEnd, html,
-                                     new ArrayList<>(savedIndentStack), new ArrayList<>(savedTypeStack));
-                    continueList = false;
-                    savedTypeStack = null;
-                    savedIndentStack = null;
-                    savedOwnerIndent = -1;
-                    // Process any content after the list (headings, paragraphs, next list prefix).
-                    if (listEnd < contLines.length) {
-                        String tail = String.join("\n",
-                                Arrays.copyOfRange(contLines, listEnd, contLines.length));
-                        html.append(convertSegment(tail));
-                    }
-                } else {
-                    html.append(convertSegment(seg));
-                }
-            } else {
-                String code = parts[i];
-                if (code.endsWith("```")) {
-                    code = code.substring(0, code.length() - 3);
-                }
-                code = code.stripTrailing();
-                code = dedent(code);
-                String preHtml = "<pre>" + esc(code) + "</pre>";
-                boolean indented = i > 0 && parts[i - 1].matches("(?s).*[ \t]+$");
-                if (indented) {
-                    // Reconstruct the active list context by scanning all text segments up to here.
-                    savedIndentStack = new ArrayList<>();
-                    savedTypeStack = new ArrayList<>();
-                    for (int k = 0; k < i; k += 2) {
-                        for (String pl : parts[k].split("\n", -1)) {
-                            if (!isOrdered(pl) && !isUnordered(pl)) continue;
-                            int indent = leadingSpaces(pl);
-                            boolean isOl = isOrdered(pl);
-                            while (!savedIndentStack.isEmpty()
-                                   && savedIndentStack.get(savedIndentStack.size() - 1) >= indent) {
-                                savedIndentStack.remove(savedIndentStack.size() - 1);
-                                savedTypeStack.remove(savedTypeStack.size() - 1);
-                            }
-                            savedIndentStack.add(indent);
-                            savedTypeStack.add(isOl);
-                        }
-                    }
-                    savedOwnerIndent = savedIndentStack.isEmpty() ? -1
-                                       : savedIndentStack.get(savedIndentStack.size() - 1);
-                    // Remove ALL trailing list-close tags and the owner item's </li> from html.
-                    String buf = html.toString();
-                    while (buf.endsWith("</ol>") || buf.endsWith("</ul>")) {
-                        html.delete(html.length() - 5, html.length());
-                        buf = html.toString();
-                    }
-                    if (buf.endsWith("</li>")) {
-                        html.delete(html.length() - 5, html.length());
-                    }
-                    // Append code block but leave the owner <li> open for sub-list content.
-                    html.append(preHtml);
-                    continueList = true;
-                } else {
-                    html.append(preHtml);
-                }
-            }
+        String source = markdown.replace("\r\n", "\n").replace('\r', '\n');
+        if (source.startsWith("\uFEFF")) {
+            source = source.substring(1);
         }
-        if (continueList) {
-            // Code block was the last content — close owner item then close all open lists.
-            html.append("</li>");
-            for (int k = savedTypeStack.size() - 1; k >= 0; k--) {
-                html.append(savedTypeStack.get(k) ? "</ol>" : "</ul>");
+        try {
+            String frontMatter = "";
+            List<String> lines = source.lines().toList();
+            int closing = frontMatterEnd(lines);
+            if (closing > 0) {
+                frontMatter = "<pre>" + esc(String.join("\n", lines.subList(1, closing))) + "</pre>\n";
+                source = String.join("\n", lines.subList(closing + 1, lines.size()));
             }
+            // Swing's HTML 3.2 parser does not know the table section elements.
+            return frontMatter + RENDERER.render(PARSER.parse(adjustRepeatedly(source)))
+                    .replaceAll("</?(?:thead|tbody)>\n?", "");
+        } catch (RuntimeException | StackOverflowError e) {
+            // flexmark fails on some malformed or very deeply nested documents.
+            LOG.log(Level.WARNING, "Markdown rendering failed, showing the source", e);
+            return "<pre>" + esc(markdown) + "</pre>";
         }
-        return html.toString();
-    }
-
-    // -------------------------------------------------------------------------
-    // block-level conversion
-    // -------------------------------------------------------------------------
-
-    private static String convertSegment(String text) {
-        StringBuilder html = new StringBuilder();
-        String[] lines = text.split("\n", -1);
-        int i = 0;
-
-        while (i < lines.length) {
-            String line = lines[i];
-
-            if (line.isBlank()) {
-                i++;
-                continue;
-            }
-
-            // --- Headings ---
-            if (line.startsWith("# ")) {
-                String heading = line.substring(2).trim();
-                html.append("<h1><a name=\"").append(slugify(heading)).append("\">")
-                        .append(inlineToHtml(heading)).append("</a></h1>");
-                i++;
-                continue;
-            }
-            if (line.startsWith("## ")) {
-                String heading = line.substring(3).trim();
-                html.append("<h2><a name=\"").append(slugify(heading)).append("\">")
-                        .append(inlineToHtml(heading)).append("</a></h2>");
-                i++;
-                continue;
-            }
-            if (line.startsWith("### ")) {
-                String heading = line.substring(4).trim();
-                html.append("<h3><a name=\"").append(slugify(heading)).append("\">")
-                        .append(inlineToHtml(heading)).append("</a></h3>");
-                i++;
-                continue;
-            }
-
-            // --- Table ---
-            if (isTableRow(line) && i + 1 < lines.length
-                    && isSeparatorRow(lines[i + 1])) {
-                i = renderTable(lines, i, html);
-                continue;
-            }
-
-            // --- List (nested ordered/unordered) ---
-            if (isUnordered(line) || isOrdered(line)) {
-                i = renderNestedList(lines, i, html);
-                continue;
-            }
-
-            // --- Blockquote ---
-            if (line.startsWith("> ")) {
-                html.append("<blockquote>");
-                while (i < lines.length && lines[i].startsWith("> ")) {
-                    html.append(inlineToHtml(lines[i].substring(2)));
-                    i++;
-                    if (i < lines.length && lines[i].startsWith("> ")) {
-                        html.append("<br>");
-                    }
-                }
-                html.append("</blockquote>");
-                continue;
-            }
-
-            // --- Paragraph ---
-            html.append("<p>");
-            while (i < lines.length && !lines[i].isBlank()
-                    && !isBlockStart(lines[i])
-                    && !(isTableRow(lines[i]) && i + 1 < lines.length
-                            && isSeparatorRow(lines[i + 1]))) {
-                html.append(inlineToHtml(lines[i]));
-                i++;
-                if (i < lines.length && !lines[i].isBlank()
-                        && !isBlockStart(lines[i])) {
-                    html.append(" ");
-                }
-            }
-            html.append("</p>");
-        }
-
-        return html.toString();
-    }
-
-    // -------------------------------------------------------------------------
-    // table rendering
-    // -------------------------------------------------------------------------
-
-    /**
-     * Renders a table starting at {@code lines[start]}.
-     *
-     * <p>{@code lines[start]} is the header row, {@code lines[start+1]} is the
-     * separator row (e.g., {@code |---|---|}).  Subsequent {@code |…|} rows are
-     * data rows.
-     *
-     * @param lines the full line array
-     * @param start index of the header row
-     * @param out   output buffer
-     * @return index of the first line after the table
-     */
-    private static int renderTable(String[] lines, int start, StringBuilder out) {
-        out.append("<table>");
-
-        // Header row
-        out.append("<tr>");
-        for (String cell : parseCells(lines[start])) {
-            out.append("<th>").append(inlineToHtml(cell.trim())).append("</th>");
-        }
-        out.append("</tr>");
-
-        // Skip separator row
-        int i = start + 2;
-
-        // Data rows
-        while (i < lines.length && isTableRow(lines[i])) {
-            out.append("<tr>");
-            for (String cell : parseCells(lines[i])) {
-                out.append("<td>").append(inlineToHtml(cell.trim())).append("</td>");
-            }
-            out.append("</tr>");
-            i++;
-        }
-
-        out.append("</table>");
-        return i;
-    }
-
-    // -------------------------------------------------------------------------
-    // inline formatting
-    // -------------------------------------------------------------------------
-
-    /**
-     * Converts inline markdown formatting within a single line to HTML.
-     *
-     * <p>Handles bold ({@code **}), italic ({@code *}), bold-italic
-     * ({@code ***}), and inline code ({@code `}).  All other text is
-     * HTML-escaped.
-     *
-     * @param text the inline markdown text
-     * @return the corresponding HTML fragment
-     */
-    static String inlineToHtml(String text) {
-        StringBuilder sb = new StringBuilder();
-        int lastEnd = 0;
-        Matcher m = INLINE.matcher(text);
-        while (m.find()) {
-            if (m.start() > lastEnd) {
-                sb.append(esc(text.substring(lastEnd, m.start())));
-            }
-            if (m.group(1) != null) {
-                sb.append("<b><em>").append(esc(m.group(1))).append("</em></b>");
-            } else if (m.group(2) != null) {
-                sb.append("<b>").append(esc(m.group(2))).append("</b>");
-            } else if (m.group(3) != null) {
-                sb.append("<em>").append(esc(m.group(3))).append("</em>");
-            } else if (m.group(4) != null) {
-                sb.append("<code>").append(esc(m.group(4))).append("</code>");
-            } else if (m.group(5) != null) {
-                sb.append("<img src=\"").append(esc(m.group(6)))
-                        .append("\" alt=\"").append(esc(m.group(5))).append("\">");
-            } else if (m.group(7) != null) {
-                sb.append("<a href=\"").append(esc(m.group(8))).append("\">")
-                        .append(esc(m.group(7))).append("</a>");
-            }
-            lastEnd = m.end();
-        }
-        if (lastEnd < text.length()) {
-            sb.append(esc(text.substring(lastEnd)));
-        }
-        return sb.toString();
     }
 
     // -------------------------------------------------------------------------
     // helpers
     // -------------------------------------------------------------------------
 
-    private static boolean isTableRow(String line) {
-        String t = line.trim();
-        return t.startsWith("|") && t.endsWith("|") && t.length() > 2;
-    }
-
-    private static boolean isSeparatorRow(String line) {
-        if (!isTableRow(line)) return false;
-        for (String cell : parseCells(line)) {
-            if (!cell.trim().matches("[:\\- ]+")) return false;
+    /**
+     * Returns the index of the line closing a leading YAML block, or -1 if the
+     * document does not start with one. A block with an empty line in it is
+     * taken for ordinary text between two thematic breaks.
+     */
+    private static int frontMatterEnd(List<String> lines) {
+        if (lines.isEmpty() || !lines.get(0).stripTrailing().equals("---")) {
+            return -1;
         }
-        return true;
+        boolean keySeen = false;
+        for (int i = 1; i < lines.size(); i++) {
+            String line = lines.get(i).stripTrailing();
+            if (keySeen && (line.equals("---") || line.equals("..."))) {
+                return i;
+            }
+            if (line.isEmpty()) {
+                return -1;
+            }
+            if (!keySeen && !line.startsWith("#")) {
+                if (!YAML_KEY.matcher(line).matches()) {
+                    return -1;
+                }
+                keySeen = true;
+            }
+        }
+        return -1;
     }
 
-    private static List<String> parseCells(String row) {
-        String t = row.trim();
-        if (t.startsWith("|")) t = t.substring(1);
-        if (t.endsWith("|")) t = t.substring(0, t.length() - 1);
-        return Arrays.asList(t.split("\\|", -1));
+    /**
+     * Applies {@link #adjustSource} until nothing changes, because one change can
+     * reveal the next place: a second table in the same paragraph, or a table
+     * under a line that was a link definition before it was escaped.
+     */
+    private static String adjustRepeatedly(String markdown) {
+        String source = markdown;
+        for (int pass = 0; pass < MAX_ADJUST_PASSES; pass++) {
+            String adjusted = adjustSource(source);
+            if (adjusted.equals(source)) {
+                break;
+            }
+            source = adjusted;
+        }
+        return source;
     }
 
-    private static boolean isUnordered(String line) {
-        return line.matches("^\\s*[-*]\\s+.*");
-    }
-
-    private static boolean isOrdered(String line) {
-        return line.matches("^\\s*\\d+\\.\\s+.*");
-    }
-
-    private static boolean isBlockStart(String line) {
-        return line.startsWith("# ")
-                || line.startsWith("## ")
-                || line.startsWith("### ")
-                || line.startsWith("> ")
-                || isUnordered(line)
-                || isOrdered(line)
-                || isTableRow(line);
+    /**
+     * Changes the source where flexmark would differ from GitHub. The parsed
+     * document is used to find the places, so that code blocks are never changed.
+     * <ul>
+     *   <li>A table that directly follows paragraph text gets an empty line
+     *       before it, otherwise it is not recognised.</li>
+     *   <li>{@code [label]: several words} is escaped. Because of
+     *       {@link Parser#SPACE_IN_LINK_URLS} it would be a link definition,
+     *       which is not displayed at all.</li>
+     * </ul>
+     */
+    private static String adjustSource(String markdown) {
+        TreeMap<Integer, String> insertions = new TreeMap<>(Comparator.reverseOrder());
+        for (Node node : PARSER.parse(markdown).getDescendants()) {
+            if (node instanceof Reference reference) {
+                if (reference.getUrlOpeningMarker().isEmpty()
+                        && reference.getUrl().toString().strip().contains(" ")) {
+                    insertions.put(reference.getStartOffset(), "\\");
+                }
+            } else if (node instanceof Paragraph paragraph) {
+                List<BasedSequence> lines = paragraph.getContentLines();
+                for (int i = 1; i + 1 < lines.size(); i++) {
+                    if (lines.get(i).toString().strip().startsWith("|")
+                            && TABLE_SEPARATOR.matcher(lines.get(i + 1).toString().strip()).matches()) {
+                        int offset = lines.get(i).getStartOffset();
+                        int lineStart = markdown.lastIndexOf('\n', offset - 1) + 1;
+                        // The empty line keeps the blockquote markers of the table's line.
+                        insertions.put(lineStart,
+                                markdown.substring(lineStart, offset).stripTrailing() + "\n");
+                        break;
+                    }
+                }
+            }
+        }
+        StringBuilder result = new StringBuilder(markdown);
+        // Last first, so that the earlier offsets stay valid.
+        insertions.forEach(result::insert);
+        return result.toString();
     }
 
     /**
      * Converts heading text to a URL-friendly slug for use as a named anchor.
-     * Lowercases the text, strips non-alphanumeric characters (except spaces and hyphens),
-     * trims, replaces spaces with hyphens, and collapses consecutive hyphens.
+     * Lowercases the text, keeps letters and digits of any script, underscores,
+     * spaces and hyphens, trims, replaces spaces with hyphens, and collapses
+     * consecutive hyphens.
      */
     static String slugify(String text) {
-        return text.toLowerCase()
-                   .replaceAll("[^a-z0-9\\s-]", "")
+        return text.toLowerCase(Locale.ROOT)
+                   .replaceAll("[^\\p{L}\\p{M}\\p{N}_\\s-]", "")
                    .trim()
                    .replaceAll("\\s+", "-")
                    .replaceAll("-+", "-");
+    }
+
+    /**
+     * Returns an anchor that Swing keeps in the document: an element without any
+     * text is dropped by its parser, so the anchor holds a zero-width space.
+     */
+    private static String anchor(String name) {
+        return "<a name=\"" + esc(name) + "\">&#8203;</a>";
     }
 
     /**
@@ -583,116 +459,72 @@ public final class MarkdownRenderer {
         }
     }
 
-    private static int renderNestedList(String[] lines, int start, StringBuilder html) {
-        return renderNestedList(lines, start, html, new ArrayList<>(), new ArrayList<>());
-    }
+    // -------------------------------------------------------------------------
+    // node rendering adjusted for Swing
+    // -------------------------------------------------------------------------
 
-    private static int renderNestedList(String[] lines, int start, StringBuilder html,
-                                         List<Integer> indentStack, List<Boolean> typeStack) {
-        int startIndent = indentStack.isEmpty() ? -1 : indentStack.get(0);
+    private static final class SwingNodeRenderer implements NodeRenderer {
 
-        int i = start;
-        while (i < lines.length) {
-            String line = lines[i];
-
-            if (line.isBlank()) {
-                int j = i + 1;
-                while (j < lines.length && lines[j].isBlank()) j++;
-                if (j < lines.length && (isOrdered(lines[j]) || isUnordered(lines[j]))) {
-                    i = j;
-                    continue;
-                }
-                break;
-            }
-
-            if (!isOrdered(line) && !isUnordered(line)) break;
-
-            int indent = leadingSpaces(line);
-            boolean ordered = isOrdered(line);
-
-            if (indentStack.isEmpty()) {
-                startIndent = indent;
-                html.append(ordered ? "<ol start=\"" + orderedListNumber(line) + "\">" : "<ul>");
-                indentStack.add(indent);
-                typeStack.add(ordered);
-            } else {
-                int topIndent = indentStack.get(indentStack.size() - 1);
-                if (indent > topIndent) {
-                    html.append(ordered ? "<ol start=\"" + orderedListNumber(line) + "\">" : "<ul>");
-                    indentStack.add(indent);
-                    typeStack.add(ordered);
-                } else if (indent < topIndent) {
-                    while (!indentStack.isEmpty() && indentStack.get(indentStack.size() - 1) > indent) {
-                        html.append(typeStack.get(typeStack.size() - 1) ? "</ol>" : "</ul>");
-                        indentStack.remove(indentStack.size() - 1);
-                        typeStack.remove(typeStack.size() - 1);
-                    }
-                    // Item is less indented than our starting level — belongs to outer context.
-                    if (indentStack.isEmpty() || indent < startIndent) {
-                        break;
-                    }
-                }
-                if (!typeStack.isEmpty() && typeStack.get(typeStack.size() - 1) != ordered) {
-                    html.append(typeStack.get(typeStack.size() - 1) ? "</ol>" : "</ul>");
-                    typeStack.set(typeStack.size() - 1, ordered);
-                    html.append(ordered ? "<ol start=\"" + orderedListNumber(line) + "\">" : "<ul>");
-                }
-            }
-
-            String content = line.replaceFirst("^\\s*(?:\\d+\\.|[-*])\\s+", "");
-            html.append("<li>").append(inlineToHtml(content));
-            i++;
-            // Lookahead: include non-list lines more indented than topIndent as continuation content.
-            int curTopIndent = indentStack.get(indentStack.size() - 1);
-            int j = i;
-            while (j < lines.length && lines[j].isBlank()) j++;
-            while (j < lines.length && !lines[j].isBlank()
-                    && !isOrdered(lines[j]) && !isUnordered(lines[j])
-                    && leadingSpaces(lines[j]) > curTopIndent) {
-                html.append(inlineToHtml(lines[j].trim()));
-                j++;
-                while (j < lines.length && lines[j].isBlank()) j++;
-            }
-            i = j;
-            html.append("</li>");
+        @Override
+        public Set<NodeRenderingHandler<?>> getNodeRenderingHandlers() {
+            return Set.of(
+                    new NodeRenderingHandler<>(Heading.class, (node, context, html) -> {
+                        String tag = "h" + node.getLevel();
+                        String slug = slugify(new TextCollectingVisitor().collectAndGetText(node));
+                        html.line().raw("<" + tag + "><a name=\"" + slug + "\">");
+                        context.renderChildren(node);
+                        html.raw("</a></" + tag + ">").line();
+                    }),
+                    // A nested <code> would get the inline-code background inside <pre>.
+                    new NodeRenderingHandler<>(FencedCodeBlock.class,
+                            (node, context, html) -> renderCode(node.getContentChars().toString(), html)),
+                    new NodeRenderingHandler<>(IndentedCodeBlock.class,
+                            (node, context, html) -> renderCode(node.getContentChars().toString(), html)),
+                    new NodeRenderingHandler<>(HtmlInline.class,
+                            (node, context, html) -> renderInlineHtml(node, html)),
+                    new NodeRenderingHandler<>(HtmlBlock.class,
+                            (node, context, html) -> renderHtmlBlock(node, html)));
         }
 
-        for (int k = typeStack.size() - 1; k >= 0; k--) {
-            html.append(typeStack.get(k) ? "</ol>" : "</ul>");
+        private static void renderCode(String code, HtmlWriter html) {
+            // Outside pre mode the writer strips leading spaces from every line.
+            html.line().openPre().raw("<pre>" + esc(code.stripTrailing()) + "</pre>").closePre().line();
         }
-        return i;
-    }
 
-    private static int leadingSpaces(String line) {
-        int n = 0;
-        while (n < line.length() && line.charAt(n) == ' ') n++;
-        return n;
-    }
-
-    private static int orderedListNumber(String line) {
-        java.util.regex.Matcher m =
-                java.util.regex.Pattern.compile("^\\s*(\\d+)\\.\\s+").matcher(line);
-        return m.find() ? Integer.parseInt(m.group(1)) : 1;
-    }
-
-    private static String dedent(String code) {
-        String[] lines = code.split("\n", -1);
-        int min = Integer.MAX_VALUE;
-        for (String l : lines) {
-            if (!l.isBlank()) {
-                int sp = 0;
-                while (sp < l.length() && l.charAt(sp) == ' ') sp++;
-                min = Math.min(min, sp);
+        private static void renderInlineHtml(HtmlInline node, HtmlWriter html) {
+            String tag = node.getChars().toString();
+            Matcher empty = EMPTY_ANCHOR.matcher(tag);
+            Matcher open = ANCHOR_OPEN.matcher(tag);
+            if (empty.matches()) {
+                html.raw(anchor(empty.group(1)));
+            } else if (open.matches() && matches(ANCHOR_CLOSE, node.getNext())) {
+                html.raw(anchor(open.group(1)));
+            } else if (!(matches(ANCHOR_CLOSE, node) && matches(ANCHOR_OPEN, node.getPrevious()))) {
+                html.raw(esc(tag));
             }
         }
-        if (min == 0 || min == Integer.MAX_VALUE) return code;
-        StringBuilder sb = new StringBuilder();
-        for (int k = 0; k < lines.length; k++) {
-            String l = lines[k];
-            sb.append(l.length() >= min ? l.substring(min) : l);
-            if (k < lines.length - 1) sb.append('\n');
+
+        private static boolean matches(Pattern pattern, Node node) {
+            return node instanceof HtmlInline && pattern.matcher(node.getChars().toString()).matches();
         }
-        return sb.toString();
+
+        private static void renderHtmlBlock(HtmlBlock node, HtmlWriter html) {
+            String block = node.getContentChars().toString().strip();
+            StringBuilder anchors = new StringBuilder();
+            Matcher m = EMPTY_ANCHOR.matcher(block);
+            int end = 0;
+            while (m.find() && block.substring(end, m.start()).isBlank()) {
+                anchors.append(anchor(m.group(1)));
+                end = m.end();
+            }
+            Matcher open = ANCHOR_OPEN.matcher(block);
+            if (open.matches()) {
+                anchors.append(anchor(open.group(1)));
+                end = block.length();
+            }
+            String content = end == block.length() ? anchors.toString() : esc(block);
+            html.line().raw("<p>" + content + "</p>").line();
+        }
     }
 
     private MarkdownRenderer() {}
