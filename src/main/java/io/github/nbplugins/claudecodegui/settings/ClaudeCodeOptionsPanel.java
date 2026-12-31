@@ -83,6 +83,8 @@ public final class ClaudeCodeOptionsPanel extends JPanel {
     private javax.swing.JCheckBox autoPlanPreviewCheck;
     /** Checkbox for context-menu session mode (checked = New, unchecked = Continue last). */
     private javax.swing.JCheckBox startNewSessionCheck;
+    /** Checkbox enabling Claude Code's plan mode in new sessions. */
+    private javax.swing.JCheckBox planModeCheck;
     /** Spinner for the maximum number of sessions shown in the session list. */
     private JSpinner sessionListLimitSpinner;
     private JSpinner choiceMenuMaxHeightSpinner;
@@ -162,6 +164,18 @@ public final class ClaudeCodeOptionsPanel extends JPanel {
         cmGbc.anchor = GridBagConstraints.WEST;
         cmGbc.insets = new Insets(8, 8, 4, 8);
         form.add(startNewSessionCheck, cmGbc);
+        row++;
+
+        // --- plan mode ---
+        planModeCheck = new javax.swing.JCheckBox("Enable plan mode");
+        planModeCheck.setToolTipText(
+                "Adds \"Plan Mode\" to the edit mode selector. Applies to new sessions.");
+        GridBagConstraints pmGbc = new GridBagConstraints();
+        pmGbc.gridx = 0; pmGbc.gridy = row;
+        pmGbc.gridwidth = 3;
+        pmGbc.anchor = GridBagConstraints.WEST;
+        pmGbc.insets = new Insets(4, 8, 4, 8);
+        form.add(planModeCheck, pmGbc);
         row++;
 
         // --- session tab dock position ---
@@ -489,6 +503,7 @@ public final class ClaudeCodeOptionsPanel extends JPanel {
         startNewSessionCheck.setSelected(
                 ClaudeCodePreferences.getContextMenuSessionMode()
                         == io.github.nbplugins.claudecodegui.model.SessionMode.NEW);
+        planModeCheck.setSelected(ClaudeCodePreferences.isPlanModeEnabled());
         sessionListLimitSpinner.setValue(ClaudeCodePreferences.getSessionListLimit());
         choiceMenuMaxHeightSpinner.setValue(ClaudeCodePreferences.getChoiceMenuMaxHeight());
         dockModeCombo.setSelectedIndex(ClaudeCodePreferences.getSessionDockMode().ordinal());
@@ -538,6 +553,7 @@ public final class ClaudeCodeOptionsPanel extends JPanel {
                 startNewSessionCheck.isSelected()
                         ? io.github.nbplugins.claudecodegui.model.SessionMode.NEW
                         : io.github.nbplugins.claudecodegui.model.SessionMode.CONTINUE_LAST);
+        ClaudeCodePreferences.setPlanModeEnabled(planModeCheck.isSelected());
         ClaudeCodePreferences.setSessionListLimit((Integer) sessionListLimitSpinner.getValue());
         ClaudeCodePreferences.setChoiceMenuMaxHeight((Integer) choiceMenuMaxHeightSpinner.getValue());
         ClaudeCodePreferences.setSessionDockMode(dockModeFromCombo(dockModeCombo));

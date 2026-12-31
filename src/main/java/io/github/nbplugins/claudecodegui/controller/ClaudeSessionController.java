@@ -1165,8 +1165,8 @@ public class ClaudeSessionController {
         widget.start();
 
         // Ensure the initial edit mode is registered so the hook can read it
-        EditMode initialMode = model.getEditMode() != null ? model.getEditMode() : EditMode.DEFAULT;
-        model.setEditMode(initialMode);
+        model.setEditMode(initialEditMode(model.getEditMode(),
+                io.github.nbplugins.claudecodegui.settings.ClaudeCodePreferences.isPlanModeEnabled()));
 
         modelDiscoveryAttempts = 0;
         discoveryForeignRejections = 0;
@@ -2975,6 +2975,17 @@ public class ClaudeSessionController {
     }
 
     /**
+     * The edit mode a new run starts with: the model's, except that a plan mode
+     * left over from the previous session is dropped when plan mode is disabled.
+     */
+    static EditMode initialEditMode(EditMode current, boolean planEnabled) {
+        if (current == null || (current == EditMode.PLAN && !planEnabled)) {
+            return EditMode.DEFAULT;
+        }
+        return current;
+    }
+
+    /**
      * Releases live-session bookkeeping when the PTY of {@code generation} exits
      * on its own (Claude quit or crashed while the tab stayed open). The check
      * and the cleanup are atomic with process replacement, so a late callback
@@ -2984,6 +2995,9 @@ public class ClaudeSessionController {
     private void onProcessExited(long generation) {
         synchronized (processOwnershipLock) {
             if (generation != processGeneration) return;
+            if (claudeProcess != null) {
+                claudeProcess.releasePlanModeSetting();
+            }
             // The tab stays open after Claude quits on its own, and Save &
             // Switch can still rename the conversation that was on screen. The
             // claims are about to be released, so the conversations they held

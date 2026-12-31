@@ -2,6 +2,7 @@ package io.github.nbplugins.claudecodegui.ui;
 
 import io.github.nbplugins.claudecodegui.model.EditMode;
 import io.github.nbplugins.claudecodegui.model.SessionLifecycle;
+import io.github.nbplugins.claudecodegui.settings.ClaudeCodePreferences;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -20,11 +21,11 @@ class ClaudeSessionTabBypassComboTest {
     @Test
     void bypassEntry_appearsWhenBypassDetected() {
         ClaudeSessionTab tab = new ClaudeSessionTab();
-        assertEquals(ClaudeSessionTab.EDIT_MODE_VALUES.length, tab.editModeItemCount(),
+        assertEquals(4, tab.editModeItemCount(),
                 "Initially combo should have 4 items (Plan, Ask on Edit, Accept on Edit, Auto Mode)");
 
         tab.onEditModeChanged(EditMode.BYPASS_PERMISSIONS);
-        assertEquals(ClaudeSessionTab.EDIT_MODE_VALUES.length + 1, tab.editModeItemCount(),
+        assertEquals(4 + 1, tab.editModeItemCount(),
                 "After BYPASS_PERMISSIONS, combo should have 5 items");
     }
 
@@ -80,5 +81,25 @@ class ClaudeSessionTabBypassComboTest {
         tab.onEditModeChanged(EditMode.BYPASS_PERMISSIONS);
         assertEquals(5, tab.editModeItemCount(),
                 "Bypass entry must not be added twice");
+    }
+
+    @Test
+    void planEntry_followsSettingOnNewSession() {
+        boolean saved = ClaudeCodePreferences.isPlanModeEnabled();
+        try {
+            ClaudeSessionTab tab = new ClaudeSessionTab();
+            ClaudeCodePreferences.setPlanModeEnabled(false);
+            tab.onLifecycleChanged(SessionLifecycle.STARTING);
+            assertEquals(3, tab.editModeItemCount());
+
+            tab.onEditModeChanged(EditMode.PLAN);
+            assertEquals(4, tab.editModeItemCount(), "Plan is shown once detected on screen");
+
+            ClaudeCodePreferences.setPlanModeEnabled(true);
+            tab.onLifecycleChanged(SessionLifecycle.STARTING);
+            assertEquals(4, tab.editModeItemCount());
+        } finally {
+            ClaudeCodePreferences.setPlanModeEnabled(saved);
+        }
     }
 }

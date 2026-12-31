@@ -121,12 +121,7 @@ public class ClaudeSessionTab extends TopComponent
     // Edit mode constants
     // -------------------------------------------------------------------------
 
-    /** Base edit modes always shown in the combo (indices 0–3). */
-    static final String[]   EDIT_MODE_LABELS = {"Plan Mode", "Ask on Edit", "Accept on Edit", "Auto Mode"};
-    static final EditMode[] EDIT_MODE_VALUES = {EditMode.PLAN, EditMode.DEFAULT, EditMode.ACCEPT_EDITS, EditMode.AUTO};
-
-    /** Label / value for the 4th entry added dynamically when bypass-permissions is detected. */
-    private static final String   BYPASS_LABEL = "Bypass Permissions";
+    private static final String   BYPASS_LABEL = EditModeItems.label(EditMode.BYPASS_PERMISSIONS);
     private static final EditMode BYPASS_VALUE = EditMode.BYPASS_PERMISSIONS;
 
     // -------------------------------------------------------------------------
@@ -289,7 +284,7 @@ public class ClaudeSessionTab extends TopComponent
     public ClaudeSessionTab(File dir) {
 
         // --- status bar ---
-        editModeCombo = new JComboBox<>(EDIT_MODE_LABELS);
+        editModeCombo = EditModeItems.createCombo();
         editModeCombo.setMaximumSize(new Dimension(130, 24));
         editModeCombo.setToolTipText("Edit mode");
         editModeCombo.addActionListener(e -> onEditModeComboChanged());
@@ -621,6 +616,15 @@ public class ClaudeSessionTab extends TopComponent
             }
             bypassPermissionsAvailable = false;
         }
+        if (s == SessionLifecycle.STARTING) {
+            updatingCombo = true;
+            try {
+                EditModeItems.setPlanVisible(editModeCombo,
+                        io.github.nbplugins.claudecodegui.settings.ClaudeCodePreferences.isPlanModeEnabled());
+            } finally {
+                updatingCombo = false;
+            }
+        }
         boolean ready = s == SessionLifecycle.READY;
         modelCombo.setEnabled(ready && modelCombo.getItemCount() > 0);
         promptPanel.setReadyState(ready);
@@ -681,7 +685,9 @@ public class ClaudeSessionTab extends TopComponent
             if (bypassPermissionsAvailable && !hasBypassItem()) {
                 editModeCombo.addItem(BYPASS_LABEL);
             }
-            int idx = editModeIndexOf(mode);
+            // Plan mode can be reached even when disabled; show it while it is real
+            if (mode == EditMode.PLAN) EditModeItems.setPlanVisible(editModeCombo, true);
+            int idx = EditModeItems.indexOf(editModeCombo, mode);
             if (idx >= 0 && editModeCombo.getSelectedIndex() != idx) {
                 editModeCombo.setSelectedIndex(idx);
             }
@@ -745,7 +751,7 @@ public class ClaudeSessionTab extends TopComponent
      * @param value the edit mode (one of {@link EditMode} values)
      */
     public void setEditMode(EditMode value) {
-        int idx = editModeIndexOf(value);
+        int idx = EditModeItems.indexOf(editModeCombo, value);
         if (idx >= 0 && editModeCombo.getSelectedIndex() != idx) {
             updatingCombo = true;
             try {
@@ -1633,7 +1639,7 @@ public class ClaudeSessionTab extends TopComponent
     private void onEditModeComboChanged() {
         if (updatingCombo) return;
         int idx = editModeCombo.getSelectedIndex();
-        EditMode mode = editModeAt(idx);
+        EditMode mode = EditModeItems.modeAt(editModeCombo, idx);
         if (mode != null) controller.onEditModeComboChanged(mode);
     }
 
@@ -1641,26 +1647,6 @@ public class ClaudeSessionTab extends TopComponent
         int idx = modelCombo.getSelectedIndex();
         if (idx < 0) return;
         controller.switchModel(idx);
-    }
-
-    /** Returns the {@link EditMode} for combo index {@code idx}, or {@code null} if out of range. */
-    private EditMode editModeAt(int idx) {
-        if (idx < 0) return null;
-        if (idx < EDIT_MODE_VALUES.length) return EDIT_MODE_VALUES[idx];
-        if (idx == EDIT_MODE_VALUES.length && editModeCombo.getItemCount() > EDIT_MODE_VALUES.length) {
-            return BYPASS_VALUE;
-        }
-        return null;
-    }
-
-    private int editModeIndexOf(EditMode value) {
-        if (value == BYPASS_VALUE) {
-            return editModeCombo.getItemCount() > EDIT_MODE_VALUES.length ? EDIT_MODE_VALUES.length : -1;
-        }
-        for (int i = 0; i < EDIT_MODE_VALUES.length; i++) {
-            if (EDIT_MODE_VALUES[i] == value) return i;
-        }
-        return -1;
     }
 
     /** Package-private for testing only. */

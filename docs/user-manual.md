@@ -72,9 +72,10 @@ Contains the input area, **▶ Send** / **✖ Cancel** buttons, and **☰ Histor
 
 | Label | Internal value | Description |
 |-------|---------------|-------------|
-| Plan Mode | `plan` | Claude can discuss and plan but cannot edit files |
+| Plan Mode | `plan` | Claude can discuss and plan but cannot edit files. Listed when **Enable plan mode** is on (see [Settings](#11-settings)) |
 | Ask on Edit | `default` | Claude asks for permission before each edit (default) |
 | Accept on Edit | `acceptEdits` | Claude applies edits automatically without asking |
+| Auto Mode | `auto` | Claude approves safe actions itself and blocks dangerous ones (not available on every plan) |
 
 Press **Shift+Tab** anywhere in the prompt panel to cycle through modes.
 
@@ -376,6 +377,7 @@ Open **Tools → Options → Claude Code** in NetBeans.
 | Setting | Default | Description |
 |---------|---------|-------------|
 | Start new session when opening with Claude | Off (Continue last) | Checked → always start a **New session** when opening with the project context menu or when NetBeans restores a closed session tab on restart. Unchecked → **Continue last**. |
+| Enable plan mode | On | Adds **Plan Mode** to the edit mode selector. When off, the plugin turns plan mode off for its sessions and hides the item (it reappears if a session is in plan mode anyway). Applies to new sessions. |
 | Session tab dock position | Editor area | Where the Claude Code session tab is docked when first opened. Choices: Editor area, Right side, Left side top, Left side bottom, Bottom dock. |
 | Send prompt key | Ctrl+Enter | Key combination that sends the prompt from the input area. |
 | Insert newline key | Enter | Key combination that inserts a newline in the input area. The send and newline keys are configured independently but cannot be set to the same value. |

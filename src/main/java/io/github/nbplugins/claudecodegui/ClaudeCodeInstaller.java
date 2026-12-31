@@ -4,6 +4,7 @@ package io.github.nbplugins.claudecodegui;
 
 import io.github.nbplugins.claudecodegui.mcp.MCPSseServer;
 import io.github.nbplugins.claudecodegui.mcp.NetBeansMCPHandler;
+import io.github.nbplugins.claudecodegui.process.ClaudeProcess;
 import io.github.nbplugins.claudecodegui.settings.ClaudeCodePreferences;
 import java.beans.PropertyChangeEvent;
 import java.beans.PropertyChangeListener;
@@ -101,6 +102,9 @@ public class ClaudeCodeInstaller extends ModuleInstall implements PropertyChange
         LOGGER.info("Claude Code NetBeans plugin is shutting down...");
 
          OpenProjects.getDefault().removePropertyChangeListener(this);
+
+        // Sessions are not stopped on IDE exit, so their overrides are undone here
+        ClaudeProcess.restoreAllPlanModeSettings();
 
         // Stop MCP server
         stopMCPServer();

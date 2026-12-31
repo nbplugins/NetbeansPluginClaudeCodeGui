@@ -136,6 +136,7 @@ net loss of capability — do not pursue it.
    }
    ```
    On session stop, the plugin removes its own keys; if the file becomes empty it is deleted.
+   It also sets `enabledPlugins["cc-plugin-plan@builtin"]` there (`false` when plan mode is enabled, `true` when disabled), even if the MCP server is not running; the previous value is restored when the last session using that directory stops or its process exits, or the IDE closes, unless someone else changed it meanwhile. Until then it is also recorded in NbPreferences (node `planOverrides`), so a value left behind by an IDE crash is recognised by the next session in that directory.
 3. Appends session flags based on `SessionMode`: `--continue` for CONTINUE_LAST, `--resume <id>` for RESUME_SPECIFIC, nothing for NEW.
 4. Launches `claude` (no `--print`, `TERM=xterm-256color`) via `pty4j` `PtyProcessBuilder`.
 5. `PtyTtyConnector` bridges the PTY master to JediTerm's `TtyConnector`. The full Claude TUI renders natively.
@@ -254,6 +255,7 @@ After any action the originating `ClaudeSessionTab` is re-activated automaticall
 | Setting | Preference key | Default | Description |
 |---------|---------------|---------|-------------|
 | "Start new session when opening with Claude" checkbox | `contextMenuSessionMode` | `CONTINUE_LAST` | Checked → `SessionMode.NEW`; unchecked → `SessionMode.CONTINUE_LAST`. Controls the mode used by the toolbar button and project context menu. |
+| "Enable plan mode" checkbox | `planModeEnabled` | true | Controls plan mode in new sessions through the `cc-plugin-plan@builtin` override; when off, "Plan Mode" is hidden from the edit mode combo. |
 | "Session list limit" spinner (1–500) | `sessionListLimit` | 30 | Max number of past sessions shown in the resume list. |
 
 **Note:** Changes to profile connection parameters (API key, base URL, proxy settings) take effect only after restarting the session. This applies to all connection types, including OpenAI Compatible Proxy.
