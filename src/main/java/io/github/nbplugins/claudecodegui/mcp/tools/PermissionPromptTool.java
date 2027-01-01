@@ -145,7 +145,8 @@ public class PermissionPromptTool implements Tool<PermissionPromptTool.Params, A
                 if (DiffTabTracker.isTracked(finalTabName)) {
                     DiffTabTracker.setRejected(finalTabName);
                 }
-            }
+            },
+            null // only the diff answers this request
         );
     }
 

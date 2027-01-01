@@ -9,7 +9,7 @@ import java.nio.file.Path;
 import java.io.Reader;
 import java.io.StringReader;
 import java.io.Writer;
-import java.util.Objects;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.logging.Level;
@@ -80,6 +80,8 @@ public final class FileDiffOpener {
      * @param onDecline    called with the (possibly empty) reason when the user clicks Decline
      * @param onCancel     called when the user clicks Cancel (caller should also send Ctrl+C)
      * @param onClose      called when the tab is closed via the × button without a decision
+     * @param answered     completes when the request is answered by any route, such as a
+     *                     timeout; {@code null} if only this diff can answer it
      */
     public static void open(
             String filePath, String before, String after, String tabName,
@@ -87,25 +89,16 @@ public final class FileDiffOpener {
             Runnable onAccept,
             Consumer<String> onDecline,
             Runnable onCancel,
-            Runnable onClose) {
+            Runnable onClose,
+            CompletionStage<?> answered) {
 
         SwingUtilities.invokeLater(() -> {
             // Look up the session tab first so its startup dir can be used as the project root.
             // hookCwd != null (hook case): match tab whose startup dir is an ancestor of hookCwd.
             //   Claude may have cd'd into a subdirectory; the tab was opened at the project root.
             // hookCwd == null (MCP case): match tab whose startup dir contains filePath.
-            final ClaudeSessionTab sessionTab = WindowManager.getDefault().getRegistry().getOpened().stream()
-                    .map(tc -> {
-                        if (!(tc instanceof ClaudeSessionTab s)) return null;
-                        File dir = s.getWorkingDirectory();
-                        if (dir == null) return null;
-                        String abs = dir.getAbsolutePath();
-                        return (hookCwd != null ? isFileUnderDirectory(hookCwd, abs)
-                                : isFileUnderDirectory(filePath, abs)) ? s : null;
-                    })
-                    .filter(Objects::nonNull)
-                    .findFirst()
-                    .orElse(null);
+            final String sessionPath = hookCwd != null ? hookCwd : filePath;
+            final ClaudeSessionTab sessionTab = CommandPermissionOpener.findSessionTab(sessionPath);
 
             // Determine if the file is outside the relevant project directory.
             // hookCwd != null (hook): use the session tab's startup dir as the project root
@@ -138,7 +131,7 @@ public final class FileDiffOpener {
             if (diffService == null) {
                 LOGGER.warning("Diff service not available; falling back to onClose for: " + tabName);
                 onClose.run();
-                activateSessionForFile(filePath);
+                activateSessionForFile(sessionPath);
                 return;
             }
 
@@ -152,14 +145,14 @@ public final class FileDiffOpener {
             } catch (IOException e) {
                 LOGGER.log(Level.WARNING, "Error creating diff view for: " + tabName, e);
                 onClose.run();
-                activateSessionForFile(filePath);
+                activateSessionForFile(sessionPath);
                 return;
             }
 
             if (diffView == null) {
                 LOGGER.warning("createDiff returned null; falling back to onClose for: " + tabName);
                 onClose.run();
-                activateSessionForFile(filePath);
+                activateSessionForFile(sessionPath);
                 return;
             }
 
@@ -179,26 +172,26 @@ public final class FileDiffOpener {
                     decided.set(true);
                     onAccept.run();
                     closeDiffRef[0].run();
-                    activateSessionForFile(filePath);
+                    activateSessionForFile(sessionPath);
                 },
                 reason -> {
                     decided.set(true);
                     onDecline.accept(reason);
                     closeDiffRef[0].run();
-                    activateSessionForFile(filePath);
+                    activateSessionForFile(sessionPath);
                 },
                 sessionTab == null ? null : () -> {
                     sessionTab.setEditMode(EditMode.ACCEPT_EDITS);
                     decided.set(true);
                     onAccept.run();
                     closeDiffRef[0].run();
-                    activateSessionForFile(filePath);
+                    activateSessionForFile(sessionPath);
                 },
                 sessionTab == null ? null : () -> {
                     decided.set(true);
                     onCancel.run();
                     closeDiffRef[0].run();
-                    activateSessionForFile(filePath);
+                    activateSessionForFile(sessionPath);
                 },
                 workingDir
             );
@@ -336,12 +329,15 @@ public final class FileDiffOpener {
                 boolean shown = sessionTab.showEmbeddedDiff(
                         outsideProject, outsideWarning,
                         toolbar, wrapperPanel, permPanel,
-                        () -> { removeAwtListener[0].run(); if (!decided.get()) { onClose.run(); activateSessionForFile(filePath); } });
-                if (shown) return;
+                        () -> { removeAwtListener[0].run(); if (!decided.get()) { onClose.run(); activateSessionForFile(sessionPath); } });
+                if (shown) {
+                    dismissWhenAnswered(answered, decided, closeDiffRef[0]);
+                    return;
+                }
             }
 
             // --- TOPLEVEL branch ---
-            TopComponent diffTC = new DiffTopComponent(removeAwtListener, decided, onClose, filePath);
+            TopComponent diffTC = new DiffTopComponent(removeAwtListener, decided, onClose, sessionPath);
             closeDiffRef[0] = diffTC::close;
             diffTC.setDisplayName(tabName);
             diffTC.setLayout(new java.awt.BorderLayout());
@@ -360,7 +356,23 @@ public final class FileDiffOpener {
                     diffTC, ClaudeCodePreferences.getFileDiffDockMode());
             diffTC.requestActive();
             SwingUtilities.invokeLater(permPanel::requestAcceptFocus);
+            dismissWhenAnswered(answered, decided, () -> { removeAwtListener[0].run(); diffTC.close(); });
         });
+    }
+
+    /**
+     * Closes a request's panel when the request is answered without it, for
+     * example because Claude stopped waiting.
+     *
+     * @param answered completes when the request is answered, may be {@code null}
+     * @param decided  set once the panel has been used
+     * @param close    removes the panel; run on the EDT
+     */
+    static void dismissWhenAnswered(CompletionStage<?> answered, AtomicBoolean decided, Runnable close) {
+        if (answered == null) return;
+        answered.whenComplete((response, error) -> SwingUtilities.invokeLater(() -> {
+            if (decided.compareAndSet(false, true)) close.run();
+        }));
     }
 
     /**
@@ -555,16 +567,8 @@ public final class FileDiffOpener {
      * ancestor of {@code filePath}.  Must be called on the EDT.
      */
     static void activateSessionForFile(String filePath) {
-        java.io.File file = new java.io.File(filePath);
-        for (TopComponent tc : WindowManager.getDefault().getRegistry().getOpened()) {
-            if (tc instanceof ClaudeSessionTab stc) {
-                java.io.File dir = stc.getWorkingDirectory();
-                if (dir != null && file.getAbsolutePath().startsWith(dir.getAbsolutePath())) {
-                    stc.requestActive();
-                    return;
-                }
-            }
-        }
+        ClaudeSessionTab tab = CommandPermissionOpener.findSessionTab(filePath);
+        if (tab != null) tab.requestActive();
     }
 
     /**
@@ -574,16 +578,8 @@ public final class FileDiffOpener {
      * @param filePath absolute path of the file whose session should be interrupted
      */
     public static void cancelCurrentPromptForFile(String filePath) {
-        java.io.File file = new java.io.File(filePath);
-        for (TopComponent tc : WindowManager.getDefault().getRegistry().getOpened()) {
-            if (tc instanceof ClaudeSessionTab stc) {
-                java.io.File dir = stc.getWorkingDirectory();
-                if (dir != null && file.getAbsolutePath().startsWith(dir.getAbsolutePath())) {
-                    stc.cancelCurrentPrompt();
-                    return;
-                }
-            }
-        }
+        ClaudeSessionTab tab = CommandPermissionOpener.findSessionTab(filePath);
+        if (tab != null) tab.cancelCurrentPrompt();
     }
 
     static final class DiffTopComponent extends TopComponent {

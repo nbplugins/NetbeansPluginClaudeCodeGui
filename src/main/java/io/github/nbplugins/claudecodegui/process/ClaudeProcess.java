@@ -9,6 +9,7 @@ import com.pty4j.PtyProcess;
 import com.pty4j.PtyProcessBuilder;
 import io.github.nbplugins.claudecodegui.model.SessionMode;
 import io.github.nbplugins.claudecodegui.settings.ClaudeCodePreferences;
+import io.github.nbplugins.claudecodegui.settings.FileEditGuardMode;
 import io.github.nbplugins.claudecodegui.settings.ClaudeProfile;
 import io.github.nbplugins.claudecodegui.settings.ClaudeProfileStore;
 import java.io.BufferedReader;
@@ -57,7 +58,10 @@ public final class ClaudeProcess {
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     /** Matcher string the plugin registers in PreToolUse hooks. */
-    static final String OUR_HOOK_MATCHER = "Edit|Write|MultiEdit";
+    static final String OUR_HOOK_MATCHER = "Edit|Write|MultiEdit|Bash";
+
+    /** Matcher registered by earlier plugin versions; removed on merge and cleanup. */
+    static final String OLD_HOOK_MATCHER = "Edit|Write|MultiEdit";
 
     /** Matcher for Stop and PermissionRequest hooks (match all). */
     static final String OUR_STOP_MATCHER = ".*";
@@ -300,6 +304,7 @@ public final class ClaudeProcess {
                               String extraCliArgs, SessionMode mode, String resumeSessionId)
             throws IOException {
         appendSessionFlags(cmd, workingDir, env, extraCliArgs, mode, resumeSessionId);
+        applyFileEditGuard(cmd, env, ClaudeCodePreferences.getFileEditGuardMode());
 
         lastCommand = toShellCommand(cmd);
         LOG.info("Claude command: " + lastCommand + " (dir: " + workingDir + ")");
@@ -379,6 +384,42 @@ public final class ClaudeProcess {
             cmd.add(resumeSessionId);
             LOG.fine("Session mode: --resume " + resumeSessionId);
         }
+    }
+
+    /**
+     * Instructs Claude to edit files with Edit/Write and turns off the
+     * directive that makes it work through Bash (undocumented variable; a value
+     * already set by the user is kept). An {@code --append-system-prompt} given
+     * in the extra CLI arguments is joined with the instruction, because the
+     * CLI honours only one, the last. They are joined by a space: on Windows a
+     * newline would cut the command line of {@code claude.cmd}.
+     *
+     * @param cmd  command line, already containing the extra CLI arguments
+     * @param env  environment of the child process
+     * @param mode the file edit guard setting
+     */
+    static void applyFileEditGuard(List<String> cmd, Map<String, String> env, FileEditGuardMode mode) {
+        String instruction = mode.instruction();
+        if (instruction == null) return;
+        env.putIfAbsent("CLAUDE_CODE_THRIFTY_SONIC", "0");
+
+        String flag = "--append-system-prompt";
+        for (int i = cmd.size() - 1; i >= 0; i--) {
+            if (cmd.get(i).equals(flag) && i + 1 < cmd.size()) {
+                cmd.set(i + 1, cmd.get(i + 1) + " " + instruction);
+                return;
+            }
+            if (cmd.get(i).startsWith(flag + "=")) {
+                cmd.set(i, cmd.get(i) + " " + instruction);
+                return;
+            }
+        }
+        cmd.add(flag);
+        cmd.add(instruction);
+    }
+
+    private static boolean isOurHookMatcher(String matcher) {
+        return OUR_HOOK_MATCHER.equals(matcher) || OLD_HOOK_MATCHER.equals(matcher);
     }
 
     /**
@@ -563,7 +604,7 @@ public final class ClaudeProcess {
             ArrayNode filtered = MAPPER.createArrayNode();
             for (JsonNode entry : preToolUse) {
                 String matcher = entry.has("matcher") ? entry.get("matcher").asText() : "";
-                if (!OUR_HOOK_MATCHER.equals(matcher)) {
+                if (!isOurHookMatcher(matcher)) {
                     filtered.add(entry);
                 }
             }
@@ -929,7 +970,7 @@ public final class ClaudeProcess {
                     ArrayNode filtered = MAPPER.createArrayNode();
                     for (JsonNode entry : preToolUse) {
                         String matcher = entry.has("matcher") ? entry.get("matcher").asText() : "";
-                        if (!OUR_HOOK_MATCHER.equals(matcher)) {
+                        if (!isOurHookMatcher(matcher)) {
                             filtered.add(entry);
                         }
                     }
@@ -1210,7 +1251,7 @@ public final class ClaudeProcess {
         return "{"
                 + "\"hooks\":{"
                 + "\"PreToolUse\":["
-                + "{\"matcher\":\"Edit|Write|MultiEdit\","
+                + "{\"matcher\":\"" + OUR_HOOK_MATCHER + "\","
                 + "\"hooks\":[{\"type\":\"http\",\"url\":\"http://127.0.0.1:" + port + "/hook\"}]}],"
                 + "\"Stop\":["
                 + "{\"matcher\":\".*\","

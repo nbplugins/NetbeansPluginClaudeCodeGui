@@ -25,6 +25,10 @@ public class DiffTabTracker {
     /** Futures for PreToolUse HTTP hook decisions (separate from MCP tool async handlers). */
     private static final ConcurrentHashMap<String, CompletableFuture<String>> pendingHookFutures = new ConcurrentHashMap<>();
 
+    /** The session directory each pending hook request comes from. */
+    private static final ConcurrentHashMap<CompletableFuture<String>, java.nio.file.Path> hookDirectories =
+            new ConcurrentHashMap<>();
+
     /**
      * Register a diff tab for async response handling.
      * @param tabName The name of the diff tab
@@ -106,7 +110,64 @@ public class DiffTabTracker {
         LOGGER.fine("Registering hook future for tab: " + tabName);
         CompletableFuture<String> future = new CompletableFuture<>();
         pendingHookFutures.put(tabName, future);
+        forgetWhenDone(tabName, future);
         return future;
+    }
+
+    /** A pending hook request: the name reserved for its tab and its future. */
+    public record PendingHook(String tabName, CompletableFuture<String> future) {}
+
+    /**
+     * Registers a hook future under a name no other pending request has. The
+     * name is taken atomically, so simultaneous requests cannot share it.
+     *
+     * @param baseName preferred display name
+     * @return the reserved name and the future to complete with the response
+     */
+    public static PendingHook registerUniqueHook(String baseName) {
+        return registerUniqueHook(baseName, null);
+    }
+
+    /**
+     * As {@link #registerUniqueHook(String)}, remembering the session the request
+     * comes from, so that it can be answered when that session is interrupted.
+     *
+     * @param baseName         preferred display name
+     * @param sessionDirectory root directory of the session, may be {@code null}
+     * @return the reserved name and the future to complete with the response
+     */
+    public static PendingHook registerUniqueHook(String baseName, String sessionDirectory) {
+        CompletableFuture<String> future = new CompletableFuture<>();
+        if (sessionDirectory != null) {
+            hookDirectories.put(future, java.nio.file.Path.of(sessionDirectory).normalize());
+            future.whenComplete((response, error) -> hookDirectories.remove(future));
+        }
+        String name = baseName;
+        int suffix = 1;
+        while (pendingHookFutures.putIfAbsent(name, future) != null) {
+            name = baseName + " (" + (++suffix) + ")";
+        }
+        LOGGER.fine("Registering hook future for tab: " + name);
+        forgetWhenDone(name, future);
+        return new PendingHook(name, future);
+    }
+
+    /**
+     * Answers every pending request of the session running in a directory.
+     *
+     * @param sessionDirectory root directory of the session
+     * @param response         complete hook response JSON
+     */
+    public static void answerHooksOf(java.nio.file.Path sessionDirectory, String response) {
+        java.nio.file.Path directory = sessionDirectory.normalize();
+        hookDirectories.forEach((future, owner) -> {
+            if (owner.equals(directory)) future.complete(response);
+        });
+    }
+
+    /** A future may also be completed directly, for example on timeout. */
+    private static void forgetWhenDone(String tabName, CompletableFuture<String> future) {
+        future.whenComplete((response, error) -> pendingHookFutures.remove(tabName, future));
     }
 
     /**

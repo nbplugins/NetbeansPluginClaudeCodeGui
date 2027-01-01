@@ -9,6 +9,7 @@
 NetBeans Claude Code GUI is a NetBeans IDE plugin that embeds the Claude Code CLI as a full interactive terminal session directly inside the IDE. You type prompts in a dedicated session tab, Claude reads and edits your project files, and the plugin provides:
 
 - **Graphical file diff** — review every proposed file change before it is written to disk; accept, decline (with an optional reason), or interrupt Claude
+- **Diffs for shell edits too** — Claude is steered to edit files with Edit/Write instead of `sed` or scripts, so the diff is not bypassed; configurable, see the [user manual](docs/user-manual.md#edits-made-through-the-shell)
 - **Interactive choice menu** — Claude's Yes/No and multiple-choice prompts appear as a native panel instead of raw terminal text
 - **Prompt history and favorites** — recall past prompts with Ctrl+Up/Down; save reusable prompts as favorites with optional keyboard shortcuts
 - **File attachments** — attach files via `@path` tokens with auto-completion popup, drag-and-drop, and clipboard paste support

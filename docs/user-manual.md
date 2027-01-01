@@ -289,6 +289,8 @@ The diff panel appears either **embedded in the session tab** (replacing the inp
 
 ![Diff panel with permission bar](screenshots/diff-panel.png)
 
+The session tab holds one embedded request at a time: a request that arrives while another is waiting opens in a separate tab. A choice menu and a request may cover each other; whichever was covered returns when the other is answered. If you interrupt Claude with Esc or Ctrl+C, or stop or restart the session, its waiting requests close (not when several sessions run in the same directory: close them yourself). After 10 minutes without an answer the panel closes and Claude Code shows its own prompt.
+
 ### Permission bar
 
 ```
@@ -364,6 +366,44 @@ When Claude writes a plan file to a `plans/` directory (e.g. `~/.claude/plans/my
 
 If the file being edited is outside the current project directory, a warning ⚠ is shown in the diff panel.
 
+### Edits made through the shell
+
+Claude Code sometimes changes files with shell commands (`sed -i`, a Python script passed to Bash) instead of the Edit and Write tools. Such changes have no diff. The plugin counteracts this in three ways, controlled by **Tools → Options → Claude Code → Advanced → File edits through Edit/Write**:
+
+1. It tells Claude in the system prompt to change files only with Edit and Write.
+2. It sets `CLAUDE_CODE_THRIFTY_SONIC=0`, an undocumented Claude Code variable that turns off the instruction to work through Bash. A value you have set yourself is kept.
+3. The **guard** checks each Bash command before it runs.
+
+The guard acts only in **Plan** and **Manual** modes. In the other modes it does nothing.
+
+| Bash command | What happens |
+|--------------|--------------|
+| A direct edit of a project file: `sed -i`, `perl -i`, `ruby -i`, `awk -i inplace`, `>`, `>>` or `tee`, or Python or Node code that visibly writes it | Rejected; Claude is told to use Edit or Write (and, unless the guard is strict, that small mass changes of the same kind are the exception) |
+| A command that may edit a file, but that the plugin cannot follow | **You are asked** |
+| Scripts inside the project, `python3 -m …`, builds, git and all other commands | Normal Claude Code permission rules |
+
+The plugin does not try to simulate the shell. You are asked when a write is made by a nested shell (`bash -c`, `$(…)`), inside `if`, `case` or after `||`, by a wrapper with its own options (`sudo -u …`, `env -u …`), or when the target depends on a variable or directory that the plugin cannot be sure of (for example after `cd` in a subshell or a script block). You are also asked about Python or Node code that starts processes, moves or deletes files, or imports other modules, about `patch` or `git apply` fed a diff from a here-document, `<`, a pipe, or a patch file that is outside the project or written by the same command, and about `mv` or `cp` that puts into the project a temporary file the same command has just written.
+
+A script file outside the project (for example in `/tmp`) is read and judged like inline code. Redirections to `*.log` files and into `build/` or `target/` directories are not treated as edits.
+
+A **bulk edit** is a command that changes files by mask (`*`), through `find -exec` or `xargs`, or in a loop. **Prompt and guard** lets bulk edits follow the normal permission rules; **Prompt and strict guard** rejects them too.
+
+### Permission request for a command
+
+The tab shows the command, and the script if it runs one. It appears even if your permission rules allow the command.
+
+| Button | Effect |
+|--------|--------|
+| **✓✓ Accept All** | Run the command and switch to "Accept on Edit" mode, where the guard is inactive |
+| **✓ Accept** | Run the whole command |
+| **✗ Decline** | Do not run it; the text in the reason field is sent to Claude |
+| **Cancel** | Do not run it and interrupt Claude's current task |
+| Close tab (×) | Claude Code shows its own permission prompt |
+
+### Limits
+
+The guard corrects a habit of the model; it is not a security barrier. Changes made by project scripts, modules, code generators and other programs are not detected. The system prompt instruction does not reach subagents, but the guard checks their commands too. If the guard gets in the way, choose **Prompt only** or **Off**. Rejection stops at once; the system prompt changes with the next new conversation (a continued or resumed one keeps its recorded prompt until it is compacted).
+
 ---
 
 ## 11. Settings
@@ -411,6 +451,7 @@ When **Auto** is selected, the plugin picks the first installed font from this p
 | Hang timeout (seconds) | 60 | Kill the process if no PTY output is received within this many seconds after launch. Set to 0 to disable. |
 | MCP server port | 28991 | Port for the internal MCP SSE server. Change only if 28991 conflicts. Requires IDE restart. |
 | Enable MCP integration | On | When unchecked, the `--mcp-config` flag is not passed to `claude`. Hooks (PreToolUse) are always configured regardless of this setting. Disable only if MCP causes issues. |
+| File edits through Edit/Write | Prompt and guard | Makes Claude edit files with Edit/Write so the IDE can show a diff: **Off**, **Prompt only**, **Prompt and guard**, **Prompt and strict guard** (rejects bulk edits too). See [Edits made through the shell](#edits-made-through-the-shell). |
 | History max depth | 200 | Maximum number of history entries kept per working directory. |
 | History TTL (days) | 0 | Number of days after which history entries expire. 0 = keep forever. |
 | Session list limit | 30 | Maximum number of past sessions shown in the session selector table. |

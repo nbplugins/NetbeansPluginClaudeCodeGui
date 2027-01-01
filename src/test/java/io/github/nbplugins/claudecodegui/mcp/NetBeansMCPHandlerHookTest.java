@@ -2,6 +2,8 @@ package io.github.nbplugins.claudecodegui.mcp;
 
 import io.github.nbplugins.claudecodegui.model.ClaudeSessionModel;
 import io.github.nbplugins.claudecodegui.model.EditMode;
+import io.github.nbplugins.claudecodegui.settings.ClaudeCodePreferences;
+import io.github.nbplugins.claudecodegui.settings.FileEditGuardMode;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -36,11 +38,13 @@ class NetBeansMCPHandlerHookTest {
     @BeforeEach
     void setUp() {
         ClaudeSessionModel.EDIT_MODE_REGISTRY.clear();
+        ClaudeCodePreferences.setFileEditGuardMode(FileEditGuardMode.GUARD);
         handler = new NetBeansMCPHandler();
     }
 
     @AfterEach
     void tearDown() {
+        ClaudeCodePreferences.setFileEditGuardMode(ClaudeCodePreferences.DEFAULT_FILE_EDIT_GUARD);
         ClaudeSessionModel.EDIT_MODE_REGISTRY.clear();
     }
 
@@ -177,17 +181,65 @@ class NetBeansMCPHandlerHookTest {
     }
 
     // -------------------------------------------------------------------------
-    // Non-file-edit tools are always auto-allowed
+    // Bash: the file edit guard
     // -------------------------------------------------------------------------
 
     @Test
-    void nonFileEditToolAutoAllowed() throws Exception {
-        String json = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"},\"cwd\":\"" + CWD + "\"}";
+    void ordinaryBashGetsNoDecisionInEveryMode() throws Exception {
+        for (EditMode mode : EditMode.values()) {
+            assertEquals("{}", bash("ls", mode), mode.key());
+        }
+    }
 
-        CompletableFuture<String> future = handler.handlePreToolUse(json);
+    @Test
+    void shellEditIsRejectedInPlanAndManualModes() throws Exception {
+        assertTrue(bash("sed -i s/a/b/ f.txt", EditMode.DEFAULT).contains("\"deny\""));
+        assertTrue(bash("sed -i s/a/b/ f.txt", EditMode.PLAN).contains("\"deny\""));
+    }
 
-        assertTrue(future.isDone(), "Non-file-edit tool must be auto-allowed immediately");
-        assertTrue(future.get(1, TimeUnit.SECONDS).contains("\"allow\""));
+    @Test
+    void shellEditPassesInPermissiveModes() throws Exception {
+        assertEquals("{}", bash("sed -i s/a/b/ f.txt", EditMode.ACCEPT_EDITS));
+        assertEquals("{}", bash("sed -i s/a/b/ f.txt", EditMode.AUTO));
+        assertEquals("{}", bash("sed -i s/a/b/ f.txt", EditMode.BYPASS_PERMISSIONS));
+    }
+
+    @Test
+    void bulkEditIsRejectedOnlyByTheStrictGuard() throws Exception {
+        assertEquals("{}", bash("sed -i s/a/b/ *.txt", EditMode.DEFAULT));
+        ClaudeCodePreferences.setFileEditGuardMode(FileEditGuardMode.STRICT);
+        assertTrue(bash("sed -i s/a/b/ *.txt", EditMode.DEFAULT).contains("\"deny\""));
+    }
+
+    @Test
+    void guardIsInactiveWhenOffOrPromptOnly() throws Exception {
+        for (FileEditGuardMode guard : new FileEditGuardMode[] {FileEditGuardMode.OFF, FileEditGuardMode.PROMPT}) {
+            ClaudeCodePreferences.setFileEditGuardMode(guard);
+            assertEquals("{}", bash("sed -i s/a/b/ f.txt", EditMode.DEFAULT), guard.name());
+        }
+    }
+
+    @Test
+    void rejectionMentionsMassChangesOnlyWhenTheyAreAllowed() throws Exception {
+        assertTrue(bash("sed -i s/a/b/ f.txt", EditMode.DEFAULT)
+                .contains("\"Use the Edit or Write tool, except for small mass changes of the same kind\""));
+        ClaudeCodePreferences.setFileEditGuardMode(FileEditGuardMode.STRICT);
+        assertTrue(bash("sed -i s/a/b/ f.txt", EditMode.DEFAULT).contains("\"Use the Edit or Write tool\""));
+    }
+
+    @Test
+    void guardIsInactiveInAPermissionModeItDoesNotKnow() throws Exception {
+        assertEquals("{}", bash("sed -i s/a/b/ f.txt", "dontAsk"));
+    }
+
+    private String bash(String command, EditMode mode) throws Exception {
+        return bash(command, mode.key());
+    }
+
+    private String bash(String command, String mode) throws Exception {
+        String json = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"" + command + "\"},"
+                + "\"cwd\":\"" + CWD + "\",\"permission_mode\":\"" + mode + "\"}";
+        return handler.handlePreToolUse(json).get(1, TimeUnit.SECONDS);
     }
 
     // -------------------------------------------------------------------------

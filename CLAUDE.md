@@ -132,7 +132,7 @@ net loss of capability — do not pursue it.
    ```json
    {
      "mcpServers": {"netbeans": {"type":"sse","url":"http://localhost:{port}/sse"}},
-     "hooks": {"PreToolUse": [{"matcher":"Edit|Write|MultiEdit","hooks":[{"type":"http","url":"http://localhost:{port}/hook"}]}]}
+     "hooks": {"PreToolUse": [{"matcher":"Edit|Write|MultiEdit|Bash","hooks":[{"type":"http","url":"http://localhost:{port}/hook"}]}]}
    }
    ```
    On session stop, the plugin removes its own keys; if the file becomes empty it is deleted.
@@ -157,9 +157,11 @@ Claude keeps `GET /sse` open (long-lived SSE stream). JSON-RPC requests arrive a
 - Keep-alive: `: ping` SSE comments every 5 s when queue is idle.
 
 #### PreToolUse HTTP hook (`/hook`)
-Configured via `settings.local.json`. Fires before `Edit`/`Write`/`MultiEdit`.
+Configured via `settings.local.json`. Fires before `Edit`/`Write`/`MultiEdit`/`Bash`.
+
+For `Bash` the file edit guard (`fileEditGuard` setting, Options → Advanced; plan and manual modes only) classifies the command with `BashFileWriteDetector` (command line) and `ScriptAnalyzer` (Python/Node code): a plain direct edit of a project file is denied, what cannot be followed is put to the user (`CommandPermissionOpener`), and everything else is answered `{}` so that Claude Code's own permission rules apply — never `allow`.
 - Claude POSTs hook JSON → `HookServlet.doPost()` computes before/after content, calls `FileDiffTab.open()`, then **blocks** on `CompletableFuture` (590 s timeout, just under Claude's 600 s limit).
-- User action → `DiffTabTracker.resolveHook()` completes the future → HTTP response body:
+- User action (or timeout, or the user interrupting Claude) completes the request's future, reserved with `DiffTabTracker.registerUniqueHook()` → HTTP response body:
   - `allow` → `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}`
   - `deny` (+ optional reason) → same with `"permissionDecision":"deny"`
   - `ask` (timeout/close) → Claude falls back to its built-in PTY permission dialog
@@ -239,7 +241,7 @@ Hash = absolute working-dir path with every `/` replaced by `-`.
 ### File-change permission flow
 Claude Code can ask permission before editing files via two paths, both using `FileDiffTab` + `PermissionPanel`:
 
-1. **PreToolUse HTTP hook** (`NetBeansMCPHandler.handlePreToolUse`) — Claude calls the plugin's SSE endpoint before each write; plugin opens a diff tab; response is a CompletableFuture resolved by `DiffTabTracker.resolveHook()`.
+1. **PreToolUse HTTP hook** (`NetBeansMCPHandler.handlePreToolUse`) — Claude calls the plugin's SSE endpoint before each write; plugin opens a diff tab; response is a CompletableFuture that the tab's buttons complete.
 2. **`permission_prompt` MCP tool** (`PermissionPromptTool`) — Claude invokes the tool directly; plugin opens the same diff tab; result is returned via `AsyncHandler` stored in `DiffTabTracker`.
 
 Both paths show the same UI: `[✓ Accept] [✗ Reject] [Reject reason (Optional)] [Cancel]`.

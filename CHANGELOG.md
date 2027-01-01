@@ -1,3 +1,5 @@
+- Fixed a diff and a choice menu hiding each other for good, and a diff staying open after you interrupted Claude or it stopped waiting for an answer
+- Fixed file changes bypassing the diff when recent Claude Code versions edit files through shell commands: in plan and manual modes such commands are now rejected in favour of Edit/Write, and you are asked about commands the plugin cannot follow (configurable in Options → Advanced → "File edits through Edit/Write")
 - Added an "Enable plan mode" setting (on by default) that restores plan mode in recent Claude Code versions
 - Improved the Markdown preview to show H4–H6 headings, horizontal rules, `~~~` code blocks, reference links and YAML front matter
 - Fixed the Markdown preview corrupting links that contain `&` and showing raw HTML from image titles as markup, failing for files in folders with `$` in their name, and not opening links to files with `%20` in the path

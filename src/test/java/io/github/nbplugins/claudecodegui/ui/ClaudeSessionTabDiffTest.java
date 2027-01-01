@@ -117,7 +117,7 @@ class ClaudeSessionTabDiffTest {
     }
 
     @Test
-    void showEmbeddedDiff_secondCall_replacesOldCard() {
+    void showEmbeddedDiff_secondCall_keepsPendingRequest() {
         ClaudeSessionTab tab = tabWithSouthCard();
 
         tab.showEmbeddedDiff(false, null, null,
@@ -126,20 +126,14 @@ class ClaudeSessionTabDiffTest {
                 null);
         JPanel firstCard = tab.currentDiffCard;
 
-        tab.showEmbeddedDiff(false, null, null,
+        boolean shown = tab.showEmbeddedDiff(false, null, null,
                 new JLabel("diff2"),
                 new FileDiffPermissionPanel(() -> {}, r -> {}, () -> {}, () -> {}, null),
                 null);
-        JPanel secondCard = tab.currentDiffCard;
 
-        assertNotSame(firstCard, secondCard, "currentDiffCard must be replaced on second call");
-        // Only the new card should remain in southCard — no stale accumulation
-        assertEquals(1, countComponents(tab.southCard),
-                "southCard must contain exactly one diff card after second showEmbeddedDiff");
-        assertFalse(isChildOf(tab.southCard, firstCard),
-                "Old diff card must be removed from southCard");
-        assertTrue(isChildOf(tab.southCard, secondCard),
-                "New diff card must be present in southCard");
+        assertFalse(shown, "a waiting request must not be replaced");
+        assertSame(firstCard, tab.currentDiffCard);
+        assertEquals(1, countComponents(tab.southCard));
     }
 
     @Test
@@ -156,6 +150,60 @@ class ClaudeSessionTabDiffTest {
         assertNull(tab.currentDiffCard, "currentDiffCard must be null after hide");
         assertEquals(0, countComponents(tab.southCard),
                 "southCard must have no diff card after hide");
+    }
+
+    @Test
+    void hideEmbeddedDiff_keepsAChoiceMenuShownOnTop() {
+        ClaudeSessionTab tab = tabWithSouthCard();
+        tab.showEmbeddedDiff(false, null, null, new JLabel("diff"),
+                new FileDiffPermissionPanel(() -> {}, r -> {}, () -> {}, () -> {}, null), null);
+        tab.activeCard = "choice";
+
+        tab.hideEmbeddedDiff();
+
+        assertEquals("choice", tab.activeCard);
+        assertNull(tab.currentDiffCard);
+    }
+
+    @Test
+    void hideEmbeddedDiff_returnsToAChoiceMenuTheDiffCovered() throws Exception {
+        ClaudeSessionTab tab = tabWithSouthCard();
+        tab.model.setActiveChoiceMenu(new io.github.nbplugins.claudecodegui.model.ChoiceMenuModel(
+                "Proceed?", java.util.List.of(), 0));
+        javax.swing.SwingUtilities.invokeAndWait(() -> {});
+        tab.showEmbeddedDiff(false, null, null, new JLabel("diff"),
+                new FileDiffPermissionPanel(() -> {}, r -> {}, () -> {}, () -> {}, null), null);
+
+        tab.hideEmbeddedDiff();
+
+        assertEquals("choice", tab.activeCard);
+    }
+
+    @Test
+    void onlyEscAndCtrlCAloneInterrupt() {
+        assertTrue(io.github.nbplugins.claudecodegui.controller.ClaudeSessionController
+                .isInterruptKey(new byte[] {0x1b}));
+        assertTrue(io.github.nbplugins.claudecodegui.controller.ClaudeSessionController
+                .isInterruptKey(new byte[] {0x03}));
+        assertFalse(io.github.nbplugins.claudecodegui.controller.ClaudeSessionController
+                .isInterruptKey(new byte[] {0x1b, '[', 'A'}), "an arrow key");
+        assertFalse(io.github.nbplugins.claudecodegui.controller.ClaudeSessionController
+                .isInterruptKey(new byte[] {'y'}));
+    }
+
+    @Test
+    void dismissWhenAnswered_closesAnUnusedPanelOnly() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger closed = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.CompletableFuture<String> answered = new java.util.concurrent.CompletableFuture<>();
+        FileDiffOpener.dismissWhenAnswered(answered, new java.util.concurrent.atomic.AtomicBoolean(false),
+                closed::incrementAndGet);
+        FileDiffOpener.dismissWhenAnswered(answered, new java.util.concurrent.atomic.AtomicBoolean(true),
+                () -> fail("the panel was already used"));
+
+        answered.complete("ask");
+        javax.swing.SwingUtilities.invokeAndWait(() -> {});
+
+        assertEquals(1, closed.get());
     }
 
     // -------------------------------------------------------------------------

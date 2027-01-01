@@ -112,6 +112,8 @@ public final class ClaudeCodeOptionsPanel extends JPanel {
     private JSpinner hangTimeoutSpinner;
     /** Checkbox to enable MCP integration (pass --mcp-config flag). */
     private javax.swing.JCheckBox mcpEnabledCheckBox;
+    /** Combo box for making Claude edit files with Edit/Write. */
+    private JComboBox<FileEditGuardMode> fileEditGuardCombo;
 
     /** send-key radio buttons: value → button */
     private final Map<String, JRadioButton> sendRadios = new LinkedHashMap<>();
@@ -392,6 +394,14 @@ public final class ClaudeCodeOptionsPanel extends JPanel {
         form.add(mcpDesc, mcpDescGbc);
         row++;
 
+        // --- file edits through Edit/Write ---
+        form.add(new JLabel("File edits through Edit/Write:"), gbc(0, row, false));
+        fileEditGuardCombo = new JComboBox<>(FileEditGuardMode.values());
+        fileEditGuardCombo.setToolTipText("<html>Makes Claude edit files with Edit/Write so the IDE can show a diff."
+                + "<br>The guard rejects shell commands that edit files, in plan and manual modes only.</html>");
+        form.add(fileEditGuardCombo, gbc(1, row, false));
+        row++;
+
         // --- history max depth ---
         form.add(new JLabel("History max depth:"), gbc(0, row, false));
         historyMaxDepthSpinner = new JSpinner(new SpinnerNumberModel(
@@ -517,6 +527,7 @@ public final class ClaudeCodeOptionsPanel extends JPanel {
         choiceMenuFocusCombo.setSelectedIndex(focusIdx >= 0 ? focusIdx : 0);
         hangTimeoutSpinner.setValue(ClaudeCodePreferences.getHangTimeoutSeconds());
         mcpEnabledCheckBox.setSelected(ClaudeCodePreferences.isMcpEnabled());
+        fileEditGuardCombo.setSelectedItem(ClaudeCodePreferences.getFileEditGuardMode());
 
         String sendVal    = ClaudeCodePreferences.getSendKey();
         String newlineVal = ClaudeCodePreferences.getNewlineKey();
@@ -566,6 +577,7 @@ public final class ClaudeCodeOptionsPanel extends JPanel {
                         : ClaudeCodePreferences.DEFAULT_CHOICE_MENU_FOCUS_MODE);
         ClaudeCodePreferences.setHangTimeoutSeconds((Integer) hangTimeoutSpinner.getValue());
         ClaudeCodePreferences.setMcpEnabled(mcpEnabledCheckBox.isSelected());
+        ClaudeCodePreferences.setFileEditGuardMode((FileEditGuardMode) fileEditGuardCombo.getSelectedItem());
         ClaudeCodePreferences.setSendKey(selectedValue(sendRadios));
         ClaudeCodePreferences.setNewlineKey(selectedValue(newlineRadios));
         ClaudeCodePreferences.setTerminalFontName(pendingFontName);

@@ -1,5 +1,9 @@
 package io.github.nbplugins.claudecodegui.process;
 
+import io.github.nbplugins.claudecodegui.settings.FileEditGuardMode;
+import java.util.Map;
+import java.util.HashMap;
+import java.util.ArrayList;
 import com.pty4j.PtyProcess;
 import io.github.nbplugins.claudecodegui.settings.ClaudeProfile;
 import java.io.File;
@@ -568,4 +572,59 @@ class ClaudeProcessTest {
         java.util.List<String> result = ClaudeProcess.parseArgs("  --verbose  ");
         assertEquals(java.util.List.of("--verbose"), result);
     }
+
+    @Test
+    void testMergeReplacesOldHookMatcherAndKeepsUserHooks() {
+        String existing = "{\"hooks\":{\"PreToolUse\":["
+                + "{\"matcher\":\"Edit|Write|MultiEdit\",\"hooks\":[]},"
+                + "{\"matcher\":\"Bash\",\"hooks\":[]}]}}";
+        String result = ClaudeProcess.mergeSettingsJson(existing, 28991, null);
+        assertEquals(1, countOccurrences(result, "Edit|Write|MultiEdit"));
+        assertTrue(result.contains("Edit|Write|MultiEdit|Bash"));
+        assertTrue(result.replace(" ", "").contains("\"matcher\":\"Bash\""), result);
+    }
+
+    @Test
+    void testCleanupRemovesOldHookMatcher() {
+        String existing = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Edit|Write|MultiEdit\",\"hooks\":[]}]}}";
+        assertNull(ClaudeProcess.cleanedSettingsJson(existing));
+    }
+
+    @Test
+    void testFileEditGuardAddsInstructionAndVariable() {
+        List<String> cmd = new ArrayList<>(List.of("claude"));
+        Map<String, String> env = new HashMap<>();
+        ClaudeProcess.applyFileEditGuard(cmd, env, FileEditGuardMode.GUARD);
+        assertEquals(List.of("claude", "--append-system-prompt", FileEditGuardMode.GUARD.instruction()), cmd);
+        assertEquals("0", env.get("CLAUDE_CODE_THRIFTY_SONIC"));
+    }
+
+    @Test
+    void testFileEditGuardOffChangesNothing() {
+        List<String> cmd = new ArrayList<>(List.of("claude"));
+        Map<String, String> env = new HashMap<>();
+        ClaudeProcess.applyFileEditGuard(cmd, env, FileEditGuardMode.OFF);
+        assertEquals(List.of("claude"), cmd);
+        assertTrue(env.isEmpty());
+    }
+
+    @Test
+    void testFileEditGuardJoinsUserSystemPromptAndKeepsUserVariable() {
+        List<String> cmd = new ArrayList<>(List.of("claude", "--append-system-prompt", "Be brief."));
+        Map<String, String> env = new HashMap<>(Map.of("CLAUDE_CODE_THRIFTY_SONIC", "1"));
+        ClaudeProcess.applyFileEditGuard(cmd, env, FileEditGuardMode.STRICT);
+        assertEquals(3, cmd.size());
+        assertEquals("Be brief. " + FileEditGuardMode.STRICT.instruction(), cmd.get(2));
+        assertEquals("1", env.get("CLAUDE_CODE_THRIFTY_SONIC"));
+    }
+
+    @Test
+    void testFileEditGuardJoinsTheLastSystemPromptFlag() {
+        List<String> cmd = new ArrayList<>(List.of(
+                "claude", "--append-system-prompt", "One.", "--append-system-prompt=Two."));
+        ClaudeProcess.applyFileEditGuard(cmd, new HashMap<>(), FileEditGuardMode.GUARD);
+        assertEquals(List.of("claude", "--append-system-prompt", "One.",
+                "--append-system-prompt=Two. " + FileEditGuardMode.GUARD.instruction()), cmd);
+    }
 }
+

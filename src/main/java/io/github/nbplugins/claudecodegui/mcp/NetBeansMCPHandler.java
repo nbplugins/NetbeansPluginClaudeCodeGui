@@ -51,6 +51,8 @@ import javax.swing.SwingUtilities;
 import org.openide.windows.WindowManager;
 import io.github.nbplugins.claudecodegui.ui.ClaudeSessionTab;
 import io.github.nbplugins.claudecodegui.settings.ClaudeCodePreferences;
+import io.github.nbplugins.claudecodegui.settings.FileEditGuardMode;
+import io.github.nbplugins.claudecodegui.ui.CommandPermissionOpener;
 import io.github.nbplugins.claudecodegui.ui.FileDiffOpener;
 import io.github.nbplugins.claudecodegui.ui.MarkdownPreviewTab;
 import io.github.nbplugins.claudecodegui.mcp.tools.DiffTabTracker;
@@ -521,6 +523,10 @@ public class NetBeansMCPHandler {
 
             LOGGER.fine("handlePreToolUse: tool=" + toolName);
 
+            if ("Bash".equals(toolName)) {
+                return handleBashPreToolUse(hook, toolInput);
+            }
+
             if (!isFileEditTool(toolName)) {
                 LOGGER.fine("Auto-allowing non-file-edit tool: " + toolName);
                 return CompletableFuture.completedFuture(hookAllowJson());
@@ -549,20 +555,23 @@ public class NetBeansMCPHandler {
             String before = computeBefore(toolInput, filePath);
             String after = computeAfter(toolName, toolInput, before);
 
-            String tabName = resolveUniqueHookTabName("Diff: " + new File(filePath).getName());
-            CompletableFuture<String> future = DiffTabTracker.registerHookFuture(tabName);
+            DiffTabTracker.PendingHook pending =
+                    DiffTabTracker.registerUniqueHook("Diff: " + new File(filePath).getName(), sessionRoot);
+            CompletableFuture<String> future = pending.future();
 
-            FileDiffOpener.open(filePath, before, after, tabName, cwd,
+            // The originating session: the edited file may lie in another session's directory
+            FileDiffOpener.open(filePath, before, after, pending.tabName(), sessionRoot,
             () -> {
-                DiffTabTracker.resolveHook(tabName, hookAllowJson());
+                future.complete(hookAllowJson());
                 openPlanPreviewIfNeeded(toolInput, filePath);
             },
-            reason -> DiffTabTracker.resolveHook(tabName, hookDenyJson(reason)),
+            reason -> future.complete(hookDenyJson(reason)),
             () -> {
-                DiffTabTracker.resolveHook(tabName, hookDenyJson(""));
-                FileDiffOpener.cancelCurrentPromptForFile(filePath);
+                future.complete(hookDenyJson(""));
+                FileDiffOpener.cancelCurrentPromptForFile(sessionRoot != null ? sessionRoot : filePath);
             },
-            () -> DiffTabTracker.resolveHook(tabName, hookAskJson())
+            () -> future.complete(hookAskJson()),
+            future
         );
 
             return future;
@@ -570,6 +579,57 @@ public class NetBeansMCPHandler {
         } catch (Exception e) {
             LOGGER.log(Level.SEVERE, "handlePreToolUse error", e);
             return CompletableFuture.completedFuture(hookAskJson());
+        }
+    }
+
+    /**
+     * Applies the file edit guard to a Bash command.
+     *
+     * <p>Anything the guard has no opinion on is answered with {@code {}}, never
+     * with "allow", so that Claude Code's permission rules still apply.
+     */
+    private CompletableFuture<String> handleBashPreToolUse(JsonNode hook, JsonNode toolInput) {
+        CompletableFuture<String> noDecision = CompletableFuture.completedFuture("{}");
+        FileEditGuardMode guard = ClaudeCodePreferences.getFileEditGuardMode();
+        String cwd = hook.has("cwd") ? hook.get("cwd").asText() : null;
+        // A mode the plugin does not know, such as dontAsk, is neither plan nor manual
+        boolean planOrManual = (hook.has("permission_mode")
+                ? EditMode.fromKey(hook.get("permission_mode").asText())
+                : java.util.Optional.of(getEditModeForCwd(cwd)))
+                .map(mode -> mode.ordinal() < EditMode.ACCEPT_EDITS.ordinal())
+                .orElse(false);
+        if (!guard.guards() || !planOrManual) {
+            return noDecision;
+        }
+
+        String command = toolInput.path("command").asText("");
+        String sessionRoot = getSessionRootForCwd(cwd);
+        BashFileWriteDetector.Result result = BashFileWriteDetector.classify(
+                command, cwd, sessionRoot, guard == FileEditGuardMode.STRICT);
+        LOGGER.fine("Bash guard: " + result.verdict() + " for " + command);
+
+        switch (result.verdict()) {
+            case REJECT -> {
+                return CompletableFuture.completedFuture(hookDenyJson(guard.rejectReason()));
+            }
+            case ASK -> {
+                DiffTabTracker.PendingHook pending =
+                        DiffTabTracker.registerUniqueHook("Command", sessionRoot);
+                CompletableFuture<String> future = pending.future();
+                CommandPermissionOpener.open(result.script(), command, pending.tabName(), sessionRoot,
+                        () -> future.complete(hookAllowJson()),
+                        reason -> future.complete(hookDenyJson(reason)),
+                        () -> {
+                            future.complete(hookDenyJson(""));
+                            FileDiffOpener.cancelCurrentPromptForFile(sessionRoot);
+                        },
+                        () -> future.complete(hookAskJson()),
+                        future);
+                return future;
+            }
+            default -> {
+                return noDecision;
+            }
         }
     }
 
@@ -671,17 +731,18 @@ public class NetBeansMCPHandler {
              + "\"permissionDecisionReason\":\"" + escaped + "\"}}";
     }
 
-    private static String hookAskJson() {
-        return "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\"}}";
+    /**
+     * Answers the pending requests of an interrupted session, which closes their
+     * panels. Claude Code drops its hook calls when interrupted.
+     *
+     * @param sessionDirectory root directory of the session
+     */
+    public static void abandonHookRequests(java.nio.file.Path sessionDirectory) {
+        DiffTabTracker.answerHooksOf(sessionDirectory, hookAskJson());
     }
 
-    private static String resolveUniqueHookTabName(String base) {
-        String name = base;
-        int suffix = 1;
-        while (DiffTabTracker.isHookTracked(name)) {
-            name = base + " (" + (++suffix) + ")";
-        }
-        return name;
+    private static String hookAskJson() {
+        return "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\"}}";
     }
 
 

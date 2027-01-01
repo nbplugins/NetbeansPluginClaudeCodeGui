@@ -1137,6 +1137,7 @@ public class ClaudeSessionController {
         connector.setInputLock(terminalInputLine);
         connector.setInputListener((bytes, sentAt) -> {
             if (Boolean.TRUE.equals(pluginPtyWrite.get())) return;
+            if (isInterruptKey(bytes)) notifyInterrupted();
             onTerminalInput(bytes, sentAt);
         });
         screenContentDetector.setSessionTag(tag);
@@ -4030,9 +4031,39 @@ public class ClaudeSessionController {
         }
         try {
             sendCancelToPty(new byte[]{0x1b}, cancelTarget);
+            notifyInterrupted();
         } catch (IOException ex) {
             LOG.warning("cancelPrompt failed: " + ex.getMessage());
         }
+    }
+
+    /** Run on the EDT after Esc or Ctrl+C was sent to Claude. */
+    private volatile Runnable interruptListener;
+
+    /**
+     * Sets a listener for the user interrupting Claude, by the panel's Cancel or
+     * by a key typed in the terminal.
+     *
+     * @param listener the listener, or {@code null} for none
+     */
+    public void setInterruptListener(Runnable listener) {
+        this.interruptListener = listener;
+    }
+
+    /**
+     * Whether terminal input is Esc or Ctrl+C on its own; an escape sequence,
+     * such as an arrow key, is not.
+     *
+     * @param bytes one block of terminal input
+     * @return {@code true} if it interrupts Claude
+     */
+    public static boolean isInterruptKey(byte[] bytes) {
+        return bytes.length == 1 && (bytes[0] == 0x1b || bytes[0] == 0x03);
+    }
+
+    private void notifyInterrupted() {
+        Runnable listener = interruptListener;
+        if (listener != null) SwingUtilities.invokeLater(listener);
     }
 
     /**

@@ -486,6 +486,39 @@ public final class ClaudeCodePreferences {
     }
 
     // -------------------------------------------------------------------------
+    // fileEditGuard
+    // -------------------------------------------------------------------------
+
+    /** Preference key: how Claude is made to edit files with Edit/Write. */
+    public static final String KEY_FILE_EDIT_GUARD = "fileEditGuard";
+    /** Default: instruction plus guard that lets bulk edits through. */
+    public static final FileEditGuardMode DEFAULT_FILE_EDIT_GUARD = FileEditGuardMode.GUARD;
+
+    /**
+     * Returns the file edit guard setting.
+     *
+     * @return the mode, never {@code null}
+     */
+    public static FileEditGuardMode getFileEditGuardMode() {
+        String raw = NbPreferences.forModule(ClaudeCodePreferences.class)
+                .get(KEY_FILE_EDIT_GUARD, DEFAULT_FILE_EDIT_GUARD.name());
+        try {
+            return FileEditGuardMode.valueOf(raw);
+        } catch (IllegalArgumentException e) {
+            return DEFAULT_FILE_EDIT_GUARD;
+        }
+    }
+
+    /**
+     * Persists the file edit guard setting.
+     *
+     * @param v the mode
+     */
+    public static void setFileEditGuardMode(FileEditGuardMode v) {
+        NbPreferences.forModule(ClaudeCodePreferences.class).put(KEY_FILE_EDIT_GUARD, v.name());
+    }
+
+    // -------------------------------------------------------------------------
     // defaultExtraCliArgs
     // -------------------------------------------------------------------------
 
