@@ -437,7 +437,25 @@ public final class BashFileWriteDetector {
             if (script == null && (commandString || arg.contains(" "))) script = arg;
             if (script != null) result = result.worst(nested(script, dirKnown, depth, bulk));
         }
+        // Without -c or a script operand, or with -s, the commands come from standard input
+        boolean standardInput = !commandString && (args.stream().anyMatch(arg -> arg.matches("-[A-Za-z]*s[A-Za-z]*"))
+                || args.stream().allMatch(arg -> arg.startsWith("-") || arg.startsWith("+") || arg.equals("pipefail")));
+        if (standardInput && command.heredoc == null) {
+            result = result.worst(redirectedScript(command, depth, bulk));
+        }
         return result;
+    }
+
+    /** Commands a shell reads through {@code <} or a pipe. */
+    private Result redirectedScript(ShellParser.Command command, int depth, boolean bulk) {
+        if (command.input == null) {
+            return command.piped ? new Result(Verdict.ASK, source) : Result.PASS;
+        }
+        String file = expand(command.input);
+        Location location = location(file, dirKnown);
+        if (location == Location.INSIDE) return Result.PASS; // a project script
+        String script = location == Location.OUTSIDE ? scriptOutsideProject(file) : null;
+        return script == null ? new Result(Verdict.ASK, source) : nested(script, dirKnown, depth, bulk);
     }
 
     private Result interpreter(boolean js, List<String> args, ShellParser.Command command, boolean bulk) {
@@ -455,6 +473,11 @@ public final class BashFileWriteDetector {
                 break;
             }
             if (!arg.startsWith("-")) {
+                // The value of an option, as in "--input-type module -e code", is not the script
+                if (js && !arg.contains("/") && !arg.matches(".*\\.[cm]?[jt]s")
+                        && args.subList(i + 1, args.size()).stream().anyMatch(a -> a.matches("-e|-p|-pe|--eval|--print"))) {
+                    continue;
+                }
                 file = arg;
                 break;
             }

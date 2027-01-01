@@ -466,4 +466,29 @@ class BashFileWriteDetectorTest {
     void rejectsTopLevelWritesBesideFunctions(String command) {
         assertEquals(Verdict.REJECT, verdict(command), command);
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "node --input-type module -e \"import fs from 'node:fs'; fs.writeFileSync('file.txt','x')\"",
+        "bash -s < $OUT/fix.sh",
+        "bash < $OUT/fix.sh",
+        "cat $OUT/fix.sh | bash",
+        "echo 'sed -i s/a/b/ file.txt' | sh -s -- arg",
+        "bash < $OUT/missing.sh",
+    })
+    void stopsScriptsFromStandardInput(String command) throws IOException {
+        Files.writeString(outside.resolve("fix.sh"), "sed -i 's/old/new/' file.txt\n");
+        assertNotEquals(Verdict.PASS, classify(command, true).verdict(), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "yes | bash install.sh",
+        "bash < scripts/setup.sh",
+        "echo ls | grep bash",
+        "node --input-type module -e \"console.log(1)\"",
+    })
+    void passesProjectScriptsAndHarmlessInput(String command) {
+        assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
+    }
 }
