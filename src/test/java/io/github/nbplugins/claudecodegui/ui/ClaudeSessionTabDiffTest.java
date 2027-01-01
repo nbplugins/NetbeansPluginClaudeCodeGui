@@ -152,6 +152,34 @@ class ClaudeSessionTabDiffTest {
                 "southCard must have no diff card after hide");
     }
 
+    @Test
+    void hideEmbeddedDiff_keepsAChoiceMenuShownOnTop() {
+        ClaudeSessionTab tab = tabWithSouthCard();
+        tab.showEmbeddedDiff(false, null, null, new JLabel("diff"),
+                new FileDiffPermissionPanel(() -> {}, r -> {}, () -> {}, () -> {}, null), null);
+        tab.activeCard = "choice";
+
+        tab.hideEmbeddedDiff();
+
+        assertEquals("choice", tab.activeCard);
+        assertNull(tab.currentDiffCard);
+    }
+
+    @Test
+    void dismissWhenAnswered_closesAnUnusedPanelOnly() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger closed = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.CompletableFuture<String> answered = new java.util.concurrent.CompletableFuture<>();
+        FileDiffOpener.dismissWhenAnswered(answered, new java.util.concurrent.atomic.AtomicBoolean(false),
+                closed::incrementAndGet);
+        FileDiffOpener.dismissWhenAnswered(answered, new java.util.concurrent.atomic.AtomicBoolean(true),
+                () -> fail("the panel was already used"));
+
+        answered.complete("ask");
+        javax.swing.SwingUtilities.invokeAndWait(() -> {});
+
+        assertEquals(1, closed.get());
+    }
+
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------

@@ -391,7 +391,8 @@ public final class ClaudeProcess {
      * directive that makes it work through Bash (undocumented variable; a value
      * already set by the user is kept). An {@code --append-system-prompt} given
      * in the extra CLI arguments is joined with the instruction, because the
-     * CLI honours only one.
+     * CLI honours only one, the last. They are joined by a space: on Windows a
+     * newline would cut the command line of {@code claude.cmd}.
      *
      * @param cmd  command line, already containing the extra CLI arguments
      * @param env  environment of the child process
@@ -403,13 +404,13 @@ public final class ClaudeProcess {
         env.putIfAbsent("CLAUDE_CODE_THRIFTY_SONIC", "0");
 
         String flag = "--append-system-prompt";
-        for (int i = 0; i < cmd.size(); i++) {
+        for (int i = cmd.size() - 1; i >= 0; i--) {
             if (cmd.get(i).equals(flag) && i + 1 < cmd.size()) {
-                cmd.set(i + 1, cmd.get(i + 1) + "\n\n" + instruction);
+                cmd.set(i + 1, cmd.get(i + 1) + " " + instruction);
                 return;
             }
             if (cmd.get(i).startsWith(flag + "=")) {
-                cmd.set(i, cmd.get(i) + "\n\n" + instruction);
+                cmd.set(i, cmd.get(i) + " " + instruction);
                 return;
             }
         }

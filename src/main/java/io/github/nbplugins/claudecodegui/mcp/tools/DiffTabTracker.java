@@ -106,7 +106,35 @@ public class DiffTabTracker {
         LOGGER.fine("Registering hook future for tab: " + tabName);
         CompletableFuture<String> future = new CompletableFuture<>();
         pendingHookFutures.put(tabName, future);
+        forgetWhenDone(tabName, future);
         return future;
+    }
+
+    /** A pending hook request: the name reserved for its tab and its future. */
+    public record PendingHook(String tabName, CompletableFuture<String> future) {}
+
+    /**
+     * Registers a hook future under a name no other pending request has. The
+     * name is taken atomically, so simultaneous requests cannot share it.
+     *
+     * @param baseName preferred display name
+     * @return the reserved name and the future to complete with the response
+     */
+    public static PendingHook registerUniqueHook(String baseName) {
+        CompletableFuture<String> future = new CompletableFuture<>();
+        String name = baseName;
+        int suffix = 1;
+        while (pendingHookFutures.putIfAbsent(name, future) != null) {
+            name = baseName + " (" + (++suffix) + ")";
+        }
+        LOGGER.fine("Registering hook future for tab: " + name);
+        forgetWhenDone(name, future);
+        return new PendingHook(name, future);
+    }
+
+    /** A future may also be completed directly, for example on timeout. */
+    private static void forgetWhenDone(String tabName, CompletableFuture<String> future) {
+        future.whenComplete((response, error) -> pendingHookFutures.remove(tabName, future));
     }
 
     /**

@@ -7,6 +7,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -534,6 +535,67 @@ class BashFileWriteDetectorTest {
     })
     void passesProjectScriptsWithArguments(String command) {
         assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "node -p \"require('./package.json').version\"",
+        "TMP=$(mktemp); curl -s http://x > \"$TMP\"",
+        "D=$(mktemp -d); cd \"$D\"; echo a > a.txt",
+        "python3 -c \"import sys; sys.stdout.buffer.write(open('a.txt','rb').read())\"",
+        "python3 -c \"import sqlite3, socket, tempfile, urllib.request\"",
+        "git apply --check <<'E'\nx\nE",
+        "git apply fix.patch",
+        "cd $OUT && patch -p1 <<'E'\nx\nE",
+        "cp $OUT/image.png docs/image.png",
+        "awk '{print $1}' file.txt",
+        "ruby -e 'puts 1' file.txt",
+        "ruby -rfileutils -e 'puts 1'",
+    })
+    void passesReadOnlyAndScratchCommands(String command) {
+        assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "patch -p1 <<'E'\n--- a/x\n+++ b/x\nE",
+        "patch -p1 < fix.patch",
+        "git apply <<'E'\nx\nE",
+        "cat fix.patch | git -c core.autocrlf=false apply",
+        "sed 's/a/b/' src/A.java > /tmp/A && mv /tmp/A src/A.java",
+        "cat > $OUT/A.java <<'E'\nx\nE\ncp $OUT/A.java src/A.java",
+        "T=$(mktemp); sed s/a/b/ a.txt > \"$T\"; mv \"$T\" a.txt",
+        "python3 -c \"import urllib.request; urllib.request.urlretrieve('u', 'a.txt')\"",
+    })
+    void asksAboutEditsThroughPatchesAndCopies(String command) {
+        assertEquals(Verdict.ASK, classify(command, true).verdict(), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "ruby -i -pe 'sub(/a/, \"b\")' src/a.rb",
+        "ruby -pi -e 'sub(/a/, \"b\")' src/a.rb",
+        "awk -i inplace '{print $1}' file.txt",
+        "gawk -i inplace -v x=1 '{print x}' file.txt",
+    })
+    void rejectsInPlaceRubyAndAwk(String command) {
+        assertEquals(Verdict.REJECT, classify(command, true).verdict(), command);
+    }
+
+    @Test
+    @Timeout(20)
+    void analysesLargeScriptsQuickly() {
+        String text = "x = 1\n".repeat(20_000);
+        assertEquals(Verdict.REJECT,
+                verdict("python3 - <<'E'\nopen('A.java','w').write('''" + text + "''')\nE"));
+    }
+
+    @Test
+    void survivesVeryLongAndVeryLargeScripts() {
+        String body = "def f():\n" + "    x = 1\n".repeat(5_000);
+        assertEquals(Verdict.REJECT, verdict("python3 - <<'E'\n" + body + "open('a.txt','w')\nE"));
+        String huge = "x = 1\n".repeat(50_000);
+        assertEquals(Verdict.ASK, verdict("python3 - <<'E'\n" + huge + "E"));
     }
 
     @Test

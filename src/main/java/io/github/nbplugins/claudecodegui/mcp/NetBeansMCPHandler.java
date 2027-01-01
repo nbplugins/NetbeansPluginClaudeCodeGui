@@ -555,21 +555,23 @@ public class NetBeansMCPHandler {
             String before = computeBefore(toolInput, filePath);
             String after = computeAfter(toolName, toolInput, before);
 
-            String tabName = resolveUniqueHookTabName("Diff: " + new File(filePath).getName());
-            CompletableFuture<String> future = DiffTabTracker.registerHookFuture(tabName);
+            DiffTabTracker.PendingHook pending =
+                    DiffTabTracker.registerUniqueHook("Diff: " + new File(filePath).getName());
+            CompletableFuture<String> future = pending.future();
 
             // The originating session: the edited file may lie in another session's directory
-            FileDiffOpener.open(filePath, before, after, tabName, sessionRoot,
+            FileDiffOpener.open(filePath, before, after, pending.tabName(), sessionRoot,
             () -> {
-                DiffTabTracker.resolveHook(tabName, hookAllowJson());
+                future.complete(hookAllowJson());
                 openPlanPreviewIfNeeded(toolInput, filePath);
             },
-            reason -> DiffTabTracker.resolveHook(tabName, hookDenyJson(reason)),
+            reason -> future.complete(hookDenyJson(reason)),
             () -> {
-                DiffTabTracker.resolveHook(tabName, hookDenyJson(""));
+                future.complete(hookDenyJson(""));
                 FileDiffOpener.cancelCurrentPromptForFile(sessionRoot != null ? sessionRoot : filePath);
             },
-            () -> DiffTabTracker.resolveHook(tabName, hookAskJson())
+            () -> future.complete(hookAskJson()),
+            future
         );
 
             return future;
@@ -593,10 +595,13 @@ public class NetBeansMCPHandler {
         CompletableFuture<String> noDecision = CompletableFuture.completedFuture("{}");
         FileEditGuardMode guard = ClaudeCodePreferences.getFileEditGuardMode();
         String cwd = hook.has("cwd") ? hook.get("cwd").asText() : null;
-        EditMode editMode = hook.has("permission_mode")
-                ? EditMode.fromKey(hook.get("permission_mode").asText()).orElse(getEditModeForCwd(cwd))
-                : getEditModeForCwd(cwd);
-        if (!guard.guards() || editMode.ordinal() >= EditMode.ACCEPT_EDITS.ordinal()) {
+        // A mode the plugin does not know, such as dontAsk, is neither plan nor manual
+        boolean planOrManual = (hook.has("permission_mode")
+                ? EditMode.fromKey(hook.get("permission_mode").asText())
+                : java.util.Optional.of(getEditModeForCwd(cwd)))
+                .map(mode -> mode.ordinal() < EditMode.ACCEPT_EDITS.ordinal())
+                .orElse(false);
+        if (!guard.guards() || !planOrManual) {
             return noDecision;
         }
 
@@ -611,16 +616,17 @@ public class NetBeansMCPHandler {
                 return CompletableFuture.completedFuture(hookDenyJson(REJECT_REASON));
             }
             case ASK -> {
-                String tabName = resolveUniqueHookTabName("Command");
-                CompletableFuture<String> future = DiffTabTracker.registerHookFuture(tabName);
-                CommandPermissionOpener.open(result.script(), command, tabName, sessionRoot,
-                        () -> DiffTabTracker.resolveHook(tabName, hookAllowJson()),
-                        reason -> DiffTabTracker.resolveHook(tabName, hookDenyJson(reason)),
+                DiffTabTracker.PendingHook pending = DiffTabTracker.registerUniqueHook("Command");
+                CompletableFuture<String> future = pending.future();
+                CommandPermissionOpener.open(result.script(), command, pending.tabName(), sessionRoot,
+                        () -> future.complete(hookAllowJson()),
+                        reason -> future.complete(hookDenyJson(reason)),
                         () -> {
-                            DiffTabTracker.resolveHook(tabName, hookDenyJson(""));
+                            future.complete(hookDenyJson(""));
                             FileDiffOpener.cancelCurrentPromptForFile(sessionRoot);
                         },
-                        () -> DiffTabTracker.resolveHook(tabName, hookAskJson()));
+                        () -> future.complete(hookAskJson()),
+                        future);
                 return future;
             }
             default -> {
@@ -729,15 +735,6 @@ public class NetBeansMCPHandler {
 
     private static String hookAskJson() {
         return "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\"}}";
-    }
-
-    private static String resolveUniqueHookTabName(String base) {
-        String name = base;
-        int suffix = 1;
-        while (DiffTabTracker.isHookTracked(name)) {
-            name = base + " (" + (++suffix) + ")";
-        }
-        return name;
     }
 
 

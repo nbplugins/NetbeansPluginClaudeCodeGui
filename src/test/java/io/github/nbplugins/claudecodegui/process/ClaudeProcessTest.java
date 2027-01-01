@@ -614,8 +614,17 @@ class ClaudeProcessTest {
         Map<String, String> env = new HashMap<>(Map.of("CLAUDE_CODE_THRIFTY_SONIC", "1"));
         ClaudeProcess.applyFileEditGuard(cmd, env, FileEditGuardMode.STRICT);
         assertEquals(3, cmd.size());
-        assertEquals("Be brief.\n\n" + FileEditGuardMode.STRICT.instruction(), cmd.get(2));
+        assertEquals("Be brief. " + FileEditGuardMode.STRICT.instruction(), cmd.get(2));
         assertEquals("1", env.get("CLAUDE_CODE_THRIFTY_SONIC"));
+    }
+
+    @Test
+    void testFileEditGuardJoinsTheLastSystemPromptFlag() {
+        List<String> cmd = new ArrayList<>(List.of(
+                "claude", "--append-system-prompt", "One.", "--append-system-prompt=Two."));
+        ClaudeProcess.applyFileEditGuard(cmd, new HashMap<>(), FileEditGuardMode.GUARD);
+        assertEquals(List.of("claude", "--append-system-prompt", "One.",
+                "--append-system-prompt=Two. " + FileEditGuardMode.GUARD.instruction()), cmd);
     }
 }
 

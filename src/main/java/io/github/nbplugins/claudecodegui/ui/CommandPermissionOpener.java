@@ -8,6 +8,7 @@ import java.awt.Font;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import javax.swing.BorderFactory;
@@ -42,10 +43,11 @@ public final class CommandPermissionOpener {
      * @param onDecline   called with the (possibly empty) reason when the user declines
      * @param onCancel    called when the user clicks Cancel
      * @param onClose     called when the tab is closed without a decision
+     * @param answered    completes when the request is answered by any route, such as a timeout
      */
     public static void open(String script, String command, String tabName, String projectRoot,
                             Runnable onAccept, Consumer<String> onDecline,
-                            Runnable onCancel, Runnable onClose) {
+                            Runnable onCancel, Runnable onClose, CompletionStage<?> answered) {
         SwingUtilities.invokeLater(() -> {
             ClaudeSessionTab sessionTab = findSessionTab(projectRoot);
             String path = projectRoot != null ? projectRoot : "";
@@ -79,7 +81,10 @@ public final class CommandPermissionOpener {
                                 FileDiffOpener.activateSessionForFile(path);
                             }
                         });
-                if (shown) return;
+                if (shown) {
+                    FileDiffOpener.dismissWhenAnswered(answered, decided, close[0]);
+                    return;
+                }
             }
 
             TopComponent tc = new FileDiffOpener.DiffTopComponent(
@@ -93,6 +98,7 @@ public final class CommandPermissionOpener {
                     tc, ClaudeCodePreferences.getFileDiffDockMode());
             tc.requestActive();
             SwingUtilities.invokeLater(permPanel::requestAcceptFocus);
+            FileDiffOpener.dismissWhenAnswered(answered, decided, close[0]);
         });
     }
 

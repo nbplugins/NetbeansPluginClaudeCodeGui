@@ -219,9 +219,18 @@ class NetBeansMCPHandlerHookTest {
         }
     }
 
+    @Test
+    void guardIsInactiveInAPermissionModeItDoesNotKnow() throws Exception {
+        assertEquals("{}", bash("sed -i s/a/b/ f.txt", "dontAsk"));
+    }
+
     private String bash(String command, EditMode mode) throws Exception {
+        return bash(command, mode.key());
+    }
+
+    private String bash(String command, String mode) throws Exception {
         String json = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"" + command + "\"},"
-                + "\"cwd\":\"" + CWD + "\",\"permission_mode\":\"" + mode.key() + "\"}";
+                + "\"cwd\":\"" + CWD + "\",\"permission_mode\":\"" + mode + "\"}";
         return handler.handlePreToolUse(json).get(1, TimeUnit.SECONDS);
     }
 

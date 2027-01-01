@@ -132,7 +132,7 @@ net loss of capability — do not pursue it.
    ```json
    {
      "mcpServers": {"netbeans": {"type":"sse","url":"http://localhost:{port}/sse"}},
-     "hooks": {"PreToolUse": [{"matcher":"Edit|Write|MultiEdit","hooks":[{"type":"http","url":"http://localhost:{port}/hook"}]}]}
+     "hooks": {"PreToolUse": [{"matcher":"Edit|Write|MultiEdit|Bash","hooks":[{"type":"http","url":"http://localhost:{port}/hook"}]}]}
    }
    ```
    On session stop, the plugin removes its own keys; if the file becomes empty it is deleted.
@@ -157,7 +157,9 @@ Claude keeps `GET /sse` open (long-lived SSE stream). JSON-RPC requests arrive a
 - Keep-alive: `: ping` SSE comments every 5 s when queue is idle.
 
 #### PreToolUse HTTP hook (`/hook`)
-Configured via `settings.local.json`. Fires before `Edit`/`Write`/`MultiEdit`.
+Configured via `settings.local.json`. Fires before `Edit`/`Write`/`MultiEdit`/`Bash`.
+
+For `Bash` the file edit guard (`fileEditGuard` setting, Options → Advanced; plan and manual modes only) classifies the command with `BashFileWriteDetector` (command line) and `ScriptAnalyzer` (Python/Node code): a plain direct edit of a project file is denied, what cannot be followed is put to the user (`CommandPermissionOpener`), and everything else is answered `{}` so that Claude Code's own permission rules apply — never `allow`.
 - Claude POSTs hook JSON → `HookServlet.doPost()` computes before/after content, calls `FileDiffTab.open()`, then **blocks** on `CompletableFuture` (590 s timeout, just under Claude's 600 s limit).
 - User action → `DiffTabTracker.resolveHook()` completes the future → HTTP response body:
   - `allow` → `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}`

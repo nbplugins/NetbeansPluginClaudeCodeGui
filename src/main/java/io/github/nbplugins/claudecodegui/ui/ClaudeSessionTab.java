@@ -646,7 +646,7 @@ public class ClaudeSessionTab extends TopComponent
                 LOG.fine(sessionTag + "[PTY prompt answer] " + answer);
                 boolean accepted = controller.writePtyAnswer(answer);
                 if (accepted) {
-                    SwingUtilities.invokeLater(() -> switchSouthCard(CARD_PROMPT));
+                    SwingUtilities.invokeLater(() -> switchSouthCard(cardAfterChoice()));
                     revalidate();
                     repaint();
                 } else {
@@ -660,11 +660,16 @@ public class ClaudeSessionTab extends TopComponent
         } else {
             if (CARD_CHOICE.equals(activeCard)) {
                 choiceMenuPanel.dismiss();
-                SwingUtilities.invokeLater(() -> switchSouthCard(CARD_PROMPT));
+                SwingUtilities.invokeLater(() -> switchSouthCard(cardAfterChoice()));
                 revalidate();
                 repaint();
             }
         }
+    }
+
+    /** A request the choice menu covered is still waiting and must be shown again. */
+    private String cardAfterChoice() {
+        return currentDiffCard != null ? CARD_DIFF : CARD_PROMPT;
     }
 
     /**
@@ -1620,7 +1625,8 @@ public class ClaudeSessionTab extends TopComponent
     public void hideEmbeddedDiff() {
         pendingDiffOnClose = null;
         if (southCard == null) return;
-        switchSouthCard(CARD_PROMPT);
+        // A choice menu shown in the meantime stays on top
+        if (CARD_DIFF.equals(activeCard)) switchSouthCard(CARD_PROMPT);
         if (currentDiffCard != null) {
             southCard.remove(currentDiffCard);
             currentDiffCard = null;

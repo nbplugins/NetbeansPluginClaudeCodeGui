@@ -1,5 +1,6 @@
 package io.github.nbplugins.claudecodegui.mcp.tools;
 
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
@@ -146,6 +147,22 @@ public class DiffTabTrackerTest {
         assertTrue(DiffTabTracker.isTracked(TAB));
         DiffTabTracker.resolveHook(TAB, ASK_JSON);
         assertFalse(DiffTabTracker.isTracked(TAB));
+    }
+
+    @Test
+    public void testRegisterUniqueHook_simultaneousRequestsGetDifferentNames() {
+        List<String> names = java.util.stream.IntStream.range(0, 200).parallel()
+                .mapToObj(i -> DiffTabTracker.registerUniqueHook("Unique").tabName())
+                .toList();
+        assertEquals(200, new java.util.HashSet<>(names).size());
+        names.forEach(name -> DiffTabTracker.resolveHook(name, ASK_JSON));
+    }
+
+    @Test
+    public void testFutureCompletedDirectlyIsForgotten() {
+        DiffTabTracker.PendingHook pending = DiffTabTracker.registerUniqueHook(TAB);
+        pending.future().complete(ASK_JSON);
+        assertFalse(DiffTabTracker.isHookTracked(pending.tabName()));
     }
 
     // ------------------------------------------------------------------

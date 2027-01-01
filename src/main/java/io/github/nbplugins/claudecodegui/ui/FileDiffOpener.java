@@ -9,6 +9,7 @@ import java.nio.file.Path;
 import java.io.Reader;
 import java.io.StringReader;
 import java.io.Writer;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.logging.Level;
@@ -79,6 +80,8 @@ public final class FileDiffOpener {
      * @param onDecline    called with the (possibly empty) reason when the user clicks Decline
      * @param onCancel     called when the user clicks Cancel (caller should also send Ctrl+C)
      * @param onClose      called when the tab is closed via the × button without a decision
+     * @param answered     completes when the request is answered by any route, such as a
+     *                     timeout; {@code null} if only this diff can answer it
      */
     public static void open(
             String filePath, String before, String after, String tabName,
@@ -86,7 +89,8 @@ public final class FileDiffOpener {
             Runnable onAccept,
             Consumer<String> onDecline,
             Runnable onCancel,
-            Runnable onClose) {
+            Runnable onClose,
+            CompletionStage<?> answered) {
 
         SwingUtilities.invokeLater(() -> {
             // Look up the session tab first so its startup dir can be used as the project root.
@@ -326,7 +330,10 @@ public final class FileDiffOpener {
                         outsideProject, outsideWarning,
                         toolbar, wrapperPanel, permPanel,
                         () -> { removeAwtListener[0].run(); if (!decided.get()) { onClose.run(); activateSessionForFile(sessionPath); } });
-                if (shown) return;
+                if (shown) {
+                    dismissWhenAnswered(answered, decided, closeDiffRef[0]);
+                    return;
+                }
             }
 
             // --- TOPLEVEL branch ---
@@ -349,7 +356,23 @@ public final class FileDiffOpener {
                     diffTC, ClaudeCodePreferences.getFileDiffDockMode());
             diffTC.requestActive();
             SwingUtilities.invokeLater(permPanel::requestAcceptFocus);
+            dismissWhenAnswered(answered, decided, () -> { removeAwtListener[0].run(); diffTC.close(); });
         });
+    }
+
+    /**
+     * Closes a request's panel when the request is answered without it, for
+     * example because Claude stopped waiting.
+     *
+     * @param answered completes when the request is answered, may be {@code null}
+     * @param decided  set once the panel has been used
+     * @param close    removes the panel; run on the EDT
+     */
+    static void dismissWhenAnswered(CompletionStage<?> answered, AtomicBoolean decided, Runnable close) {
+        if (answered == null) return;
+        answered.whenComplete((response, error) -> SwingUtilities.invokeLater(() -> {
+            if (decided.compareAndSet(false, true)) close.run();
+        }));
     }
 
     /**

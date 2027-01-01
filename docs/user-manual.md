@@ -289,6 +289,8 @@ The diff panel appears either **embedded in the session tab** (replacing the inp
 
 ![Diff panel with permission bar](screenshots/diff-panel.png)
 
+The session tab holds one embedded request at a time: a request that arrives while another is waiting opens in a separate tab. A choice menu may cover a waiting request; the request returns when the menu closes. If Claude stops waiting for an answer (after 10 minutes), the panel closes and Claude Code shows its own prompt.
+
 ### Permission bar
 
 ```
@@ -376,11 +378,11 @@ The guard acts only in **Plan** and **Manual** modes. In the other modes it does
 
 | Bash command | What happens |
 |--------------|--------------|
-| A direct edit of a project file: `sed -i`, `perl -i`, `>`, `>>` or `tee`, or Python or Node code that visibly writes it | Rejected; Claude is told to use Edit or Write |
+| A direct edit of a project file: `sed -i`, `perl -i`, `ruby -i`, `awk -i inplace`, `>`, `>>` or `tee`, or Python or Node code that visibly writes it | Rejected; Claude is told to use Edit or Write |
 | A command that may edit a file, but that the plugin cannot follow | **You are asked** |
 | Scripts inside the project, `python3 -m …`, builds, git and all other commands | Normal Claude Code permission rules |
 
-The plugin does not try to simulate the shell. You are asked when a write is made by a nested shell (`bash -c`, `$(…)`), inside `if`, `case` or after `||`, by a wrapper with its own options (`sudo -u …`, `env -u …`), or when the target depends on a variable or directory that the plugin cannot be sure of (for example after `cd` in a subshell or a script block). You are also asked about Python or Node code that starts processes, moves or deletes files, or imports other modules.
+The plugin does not try to simulate the shell. You are asked when a write is made by a nested shell (`bash -c`, `$(…)`), inside `if`, `case` or after `||`, by a wrapper with its own options (`sudo -u …`, `env -u …`), or when the target depends on a variable or directory that the plugin cannot be sure of (for example after `cd` in a subshell or a script block). You are also asked about Python or Node code that starts processes, moves or deletes files, or imports other modules, about a diff fed to `patch` or `git apply` from a here-document, a file or a pipe, and about `mv` or `cp` that puts into the project a temporary file the same command has just written.
 
 A script file outside the project (for example in `/tmp`) is read and judged like inline code. Redirections to `*.log` files and into `build/` or `target/` directories are not treated as edits.
 
