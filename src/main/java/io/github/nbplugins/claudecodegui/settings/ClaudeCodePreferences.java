@@ -486,6 +486,35 @@ public final class ClaudeCodePreferences {
     }
 
     // -------------------------------------------------------------------------
+    // hideDiffPanel
+    // -------------------------------------------------------------------------
+
+    /** Preference key: whether Claude Code's own diff panel is kept closed. */
+    public static final String KEY_HIDE_DIFF_PANEL = "hideDiffPanel";
+    /** Default: hidden, it duplicates the IDE diff. */
+    public static final boolean DEFAULT_HIDE_DIFF_PANEL = true;
+
+    /**
+     * Returns {@code true} if new sessions should not open Claude Code's diff panel.
+     *
+     * @return {@code true} if the panel is to be hidden
+     */
+    public static boolean isDiffPanelHidden() {
+        return NbPreferences.forModule(ClaudeCodePreferences.class)
+                .getBoolean(KEY_HIDE_DIFF_PANEL, DEFAULT_HIDE_DIFF_PANEL);
+    }
+
+    /**
+     * Persists the diff panel setting.
+     *
+     * @param v {@code true} to hide the panel
+     */
+    public static void setDiffPanelHidden(boolean v) {
+        NbPreferences.forModule(ClaudeCodePreferences.class)
+                .putBoolean(KEY_HIDE_DIFF_PANEL, v);
+    }
+
+    // -------------------------------------------------------------------------
     // fileEditGuard
     // -------------------------------------------------------------------------
 

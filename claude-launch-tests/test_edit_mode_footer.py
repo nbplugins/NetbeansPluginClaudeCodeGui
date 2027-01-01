@@ -29,17 +29,18 @@ SHIFT_TAB = '\x1b[Z'
 
 
 class Term:
-    def __init__(self, argv, cwd):
+    def __init__(self, argv, cwd, cols=COLS, rows=ROWS, extra_env=None):
         env = dict(os.environ)
+        env.update(extra_env or {})
         env.pop('CLAUDECODE', None)
         env.pop('CLAUDE_CODE_ENTRYPOINT', None)
         env['TERM'] = 'xterm-256color'
-        self.screen = pyte.Screen(COLS, ROWS)
+        self.screen = pyte.Screen(cols, rows)
         self.stream = pyte.Stream(self.screen)
         self.lock = threading.Lock()
         if os.name == 'nt':
             from winpty import PtyProcess
-            self.proc = PtyProcess.spawn(argv, cwd=cwd, env=env, dimensions=(ROWS, COLS))
+            self.proc = PtyProcess.spawn(argv, cwd=cwd, env=env, dimensions=(rows, cols))
             self._read = lambda: self.proc.read(4096)
             self._write = self.proc.write
         else:
@@ -47,7 +48,7 @@ class Term:
             import subprocess
             master, slave = pty.openpty()
             import fcntl, struct, termios
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', ROWS, COLS, 0, 0))
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
             self.proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=slave,
                                          stdout=slave, stderr=slave, close_fds=True)
             self._read = lambda: os.read(master, 4096).decode('utf-8', 'replace')

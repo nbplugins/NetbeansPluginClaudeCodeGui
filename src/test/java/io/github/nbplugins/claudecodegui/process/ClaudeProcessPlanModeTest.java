@@ -154,12 +154,14 @@ class ClaudeProcessPlanModeTest {
     void failedStartReleasesTheOverride() {
         String previous = ClaudeCodePreferences.getClaudeExecutablePath();
         ClaudeCodePreferences.setClaudeExecutablePath(dir.resolve("no-such-claude").toString());
+        ClaudeCodePreferences.setDiffPanelHidden(false); // not the developer's ~/.claude.json
         try {
             org.junit.jupiter.api.Assertions.assertThrows(IOException.class,
                     () -> new ClaudeProcess().start(dir.toString(), null));
             assertFalse(Files.exists(cfg()));
         } finally {
             ClaudeCodePreferences.setClaudeExecutablePath(previous);
+            ClaudeCodePreferences.setDiffPanelHidden(ClaudeCodePreferences.DEFAULT_HIDE_DIFF_PANEL);
         }
     }
 
