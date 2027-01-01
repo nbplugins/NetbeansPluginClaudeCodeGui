@@ -30,6 +30,8 @@ final class ShellParser {
         final List<String> substitutions = new ArrayList<>();
         /** {@code 1} marks the start of a {@code ( ... )} subshell and {@code -1} its end. */
         int subshell;
+        /** {@code &&} or {@code ||} if the command runs depending on the previous one. */
+        String joinedBy;
 
         private boolean isEmpty() {
             return words.isEmpty() && outputs.isEmpty() && heredoc == null && input == null;
@@ -102,6 +104,9 @@ final class ShellParser {
             } else if (c == ';' || c == '|' || c == '&' || c == '(' || c == ')') {
                 boolean pipe = c == '|' && !source.startsWith("||", pos);
                 endCommand(pipe);
+                if (source.startsWith("||", pos) || source.startsWith("&&", pos)) {
+                    current.joinedBy = source.substring(pos, pos + 2);
+                }
                 pos += source.startsWith("||", pos) || source.startsWith("&&", pos) ? 2 : 1;
                 // The ")" of a case pattern has no matching "("
                 if (c == '(') {

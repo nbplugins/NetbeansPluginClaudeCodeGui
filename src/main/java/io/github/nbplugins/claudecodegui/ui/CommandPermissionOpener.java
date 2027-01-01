@@ -120,7 +120,8 @@ public final class CommandPermissionOpener {
         return panel;
     }
 
-    private static ClaudeSessionTab findSessionTab(String projectRoot) {
+    /** Returns the session running in the deepest directory that contains {@code projectRoot}. */
+    static ClaudeSessionTab findSessionTab(String projectRoot) {
         if (projectRoot == null) return null;
         List<ClaudeSessionTab> tabs = new ArrayList<>();
         List<File> directories = new ArrayList<>();

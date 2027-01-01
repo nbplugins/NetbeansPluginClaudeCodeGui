@@ -555,16 +555,8 @@ public final class FileDiffOpener {
      * ancestor of {@code filePath}.  Must be called on the EDT.
      */
     static void activateSessionForFile(String filePath) {
-        java.io.File file = new java.io.File(filePath);
-        for (TopComponent tc : WindowManager.getDefault().getRegistry().getOpened()) {
-            if (tc instanceof ClaudeSessionTab stc) {
-                java.io.File dir = stc.getWorkingDirectory();
-                if (dir != null && file.getAbsolutePath().startsWith(dir.getAbsolutePath())) {
-                    stc.requestActive();
-                    return;
-                }
-            }
-        }
+        ClaudeSessionTab tab = CommandPermissionOpener.findSessionTab(filePath);
+        if (tab != null) tab.requestActive();
     }
 
     /**
@@ -574,16 +566,8 @@ public final class FileDiffOpener {
      * @param filePath absolute path of the file whose session should be interrupted
      */
     public static void cancelCurrentPromptForFile(String filePath) {
-        java.io.File file = new java.io.File(filePath);
-        for (TopComponent tc : WindowManager.getDefault().getRegistry().getOpened()) {
-            if (tc instanceof ClaudeSessionTab stc) {
-                java.io.File dir = stc.getWorkingDirectory();
-                if (dir != null && file.getAbsolutePath().startsWith(dir.getAbsolutePath())) {
-                    stc.cancelCurrentPrompt();
-                    return;
-                }
-            }
-        }
+        ClaudeSessionTab tab = CommandPermissionOpener.findSessionTab(filePath);
+        if (tab != null) tab.cancelCurrentPrompt();
     }
 
     static final class DiffTopComponent extends TopComponent {

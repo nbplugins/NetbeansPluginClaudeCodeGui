@@ -275,4 +275,44 @@ class BashFileWriteDetectorTest {
     void asksWhenTheTargetOrModeIsUnknown(String command) {
         assertEquals(Verdict.ASK, verdict(command), command);
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "python3 -c \"from pathlib import Path; mode='w'; Path('file.txt').open(mode)\"",
+        "for f in a.txt b.txt; do printf x > \"$f\"; done",
+        "for f in a.txt b.txt; do echo | tee \"$f\"; done",
+        "while read f; do echo x >> \"$f\"; done < list",
+        "env -u FOO python3 -c \"open('file.txt','w').write('x')\"",
+        "env --unset FOO -i A=1 sed -i s/a/b/ file.txt",
+        "sudo -u root sed -i s/a/b/ file.txt",
+        "nice -n 5 sed -i s/a/b/ file.txt",
+        "timeout -s KILL -k 5 10 sed -i s/a/b/ file.txt",
+        "stdbuf -o L sed -i s/a/b/ file.txt",
+        "cd $OUT && env -C $PRJ sed -i s/a/b/ file.txt",
+        "env -S 'sed -i s/a/b/ file.txt'",
+        "if false; then cd $OUT; fi; sed -i 's/a/b/' file.txt",
+        "false && cd $OUT; sed -i s/a/b/ file.txt",
+        "true || cd $OUT; sed -i s/a/b/ file.txt",
+        "test -d x &&\n cd $OUT; echo x > file.txt",
+        "case $x in a) cd $OUT;; esac; sed -i s/a/b/ file.txt",
+        "for d in a; do cd $OUT; done; sed -i s/a/b/ file.txt",
+    })
+    void rejectsEditsBehindWrappersBranchesAndLoops(String command) {
+        assertEquals(Verdict.REJECT, classify(command, true).verdict(), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "command -v sed -i file.txt",
+        "cd $OUT && sed -i s/a/b/ file.txt",
+        "mkdir -p $OUT/w && cd $OUT/w; echo x > file.txt",
+        "cd $OUT || exit 1; sed -i s/a/b/ file.txt",
+        "if true; then ls; fi; cd $OUT; sed -i s/a/b/ file.txt",
+        "false && cd /; cd $OUT; sed -i s/a/b/ file.txt",
+        "env -u FOO ls",
+        "python3 -c \"from zipfile import ZipFile; ZipFile('a.zip').open('name')\"",
+    })
+    void passesWhereTheDirectoryOrProgramIsClear(String command) {
+        assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
+    }
 }
