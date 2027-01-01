@@ -166,6 +166,32 @@ class ClaudeSessionTabDiffTest {
     }
 
     @Test
+    void hideEmbeddedDiff_returnsToAChoiceMenuTheDiffCovered() throws Exception {
+        ClaudeSessionTab tab = tabWithSouthCard();
+        tab.model.setActiveChoiceMenu(new io.github.nbplugins.claudecodegui.model.ChoiceMenuModel(
+                "Proceed?", java.util.List.of(), 0));
+        javax.swing.SwingUtilities.invokeAndWait(() -> {});
+        tab.showEmbeddedDiff(false, null, null, new JLabel("diff"),
+                new FileDiffPermissionPanel(() -> {}, r -> {}, () -> {}, () -> {}, null), null);
+
+        tab.hideEmbeddedDiff();
+
+        assertEquals("choice", tab.activeCard);
+    }
+
+    @Test
+    void onlyEscAndCtrlCAloneInterrupt() {
+        assertTrue(io.github.nbplugins.claudecodegui.controller.ClaudeSessionController
+                .isInterruptKey(new byte[] {0x1b}));
+        assertTrue(io.github.nbplugins.claudecodegui.controller.ClaudeSessionController
+                .isInterruptKey(new byte[] {0x03}));
+        assertFalse(io.github.nbplugins.claudecodegui.controller.ClaudeSessionController
+                .isInterruptKey(new byte[] {0x1b, '[', 'A'}), "an arrow key");
+        assertFalse(io.github.nbplugins.claudecodegui.controller.ClaudeSessionController
+                .isInterruptKey(new byte[] {'y'}));
+    }
+
+    @Test
     void dismissWhenAnswered_closesAnUnusedPanelOnly() throws Exception {
         java.util.concurrent.atomic.AtomicInteger closed = new java.util.concurrent.atomic.AtomicInteger();
         java.util.concurrent.CompletableFuture<String> answered = new java.util.concurrent.CompletableFuture<>();

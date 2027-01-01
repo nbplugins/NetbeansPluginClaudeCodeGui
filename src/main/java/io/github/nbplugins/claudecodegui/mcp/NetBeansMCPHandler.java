@@ -556,7 +556,7 @@ public class NetBeansMCPHandler {
             String after = computeAfter(toolName, toolInput, before);
 
             DiffTabTracker.PendingHook pending =
-                    DiffTabTracker.registerUniqueHook("Diff: " + new File(filePath).getName());
+                    DiffTabTracker.registerUniqueHook("Diff: " + new File(filePath).getName(), sessionRoot);
             CompletableFuture<String> future = pending.future();
 
             // The originating session: the edited file may lie in another session's directory
@@ -616,7 +616,8 @@ public class NetBeansMCPHandler {
                 return CompletableFuture.completedFuture(hookDenyJson(REJECT_REASON));
             }
             case ASK -> {
-                DiffTabTracker.PendingHook pending = DiffTabTracker.registerUniqueHook("Command");
+                DiffTabTracker.PendingHook pending =
+                        DiffTabTracker.registerUniqueHook("Command", sessionRoot);
                 CompletableFuture<String> future = pending.future();
                 CommandPermissionOpener.open(result.script(), command, pending.tabName(), sessionRoot,
                         () -> future.complete(hookAllowJson()),
@@ -731,6 +732,16 @@ public class NetBeansMCPHandler {
         return "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\","
              + "\"permissionDecision\":\"deny\","
              + "\"permissionDecisionReason\":\"" + escaped + "\"}}";
+    }
+
+    /**
+     * Answers the pending requests of an interrupted session, which closes their
+     * panels. Claude Code drops its hook calls when interrupted.
+     *
+     * @param sessionDirectory root directory of the session
+     */
+    public static void abandonHookRequests(java.nio.file.Path sessionDirectory) {
+        DiffTabTracker.answerHooksOf(sessionDirectory, hookAskJson());
     }
 
     private static String hookAskJson() {

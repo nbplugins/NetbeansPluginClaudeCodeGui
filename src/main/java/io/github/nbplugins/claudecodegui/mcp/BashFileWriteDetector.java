@@ -428,16 +428,42 @@ public final class BashFileWriteDetector {
         return result;
     }
 
-    /** {@code patch} fed with a diff written on the command line or piped in. */
+    /**
+     * {@code patch} fed with a diff written on the command line, piped in, or
+     * read from a file that is not one of the project's.
+     */
     private Result patch(List<String> args, ShellParser.Command command) {
-        if (command.heredoc == null && command.input == null && !command.piped) return Result.PASS;
-        if (args.contains("--dry-run")) return Result.PASS;
-        return dirKnown && !dir.startsWith(root) ? Result.PASS : new Result(Verdict.ASK, source);
+        if (args.contains("--dry-run") || (dirKnown && !dir.startsWith(root))) return Result.PASS;
+        String file = null;
+        int operands = 0;
+        for (int i = 0; i < args.size(); i++) {
+            String arg = args.get(i);
+            if ((arg.equals("-i") || arg.equals("--input")) && i + 1 < args.size()) {
+                file = args.get(++i);
+            } else if (arg.startsWith("--input=")) {
+                file = arg.substring("--input=".length());
+            } else if (arg.startsWith("-i") && arg.length() > 2) {
+                file = arg.substring(2);
+            } else if (arg.matches("-[pdoDrBFzgY]")) {
+                i++;
+            } else if (!arg.startsWith("-") && ++operands == 2 && file == null) {
+                file = arg;
+            }
+        }
+        boolean given = command.heredoc != null || command.input != null || command.piped
+                || (file != null && foreign(dirKnown ? dir : null, file));
+        return given ? new Result(Verdict.ASK, source) : Result.PASS;
     }
 
-    /** {@code git apply} fed in the same way. */
+    /** Whether a patch file is anything but a file the project already had. */
+    private boolean foreign(Path directory, String file) {
+        if (file.contains("$") || (directory == null && !Path.of(file).isAbsolute())) return true;
+        Path path = directory == null ? Path.of(file).normalize() : directory.resolve(file).normalize();
+        return !path.startsWith(root) || heredocFiles.containsKey(path);
+    }
+
+    /** {@code git apply} fed in the same ways. */
     private Result gitApply(List<String> args, ShellParser.Command command) {
-        if (command.heredoc == null && command.input == null && !command.piped) return Result.PASS;
         Path directory = dirKnown ? dir : null;
         int i = 0;
         for (; i < args.size() && args.get(i).startsWith("-"); i++) {
@@ -452,7 +478,10 @@ public final class BashFileWriteDetector {
         boolean reads = options.stream().anyMatch(option -> option.equals("--cached")
                 || (!options.contains("--apply") && option.matches("--(check|stat|numstat|summary)")));
         if (reads || (directory != null && !directory.startsWith(root))) return Result.PASS;
-        return new Result(Verdict.ASK, source);
+        Path from = directory;
+        boolean given = command.heredoc != null || command.input != null || command.piped
+                || options.stream().anyMatch(option -> !option.startsWith("-") && foreign(from, option));
+        return given ? new Result(Verdict.ASK, source) : Result.PASS;
     }
 
     /**

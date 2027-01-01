@@ -186,7 +186,7 @@ public class ClaudeSessionTab extends TopComponent
     // MVC
     // -------------------------------------------------------------------------
 
-    private final ClaudeSessionModel      model      = new ClaudeSessionModel();
+    final ClaudeSessionModel              model      = new ClaudeSessionModel();
     private final ClaudeSessionController controller =
             new ClaudeSessionController(model, this::getScreenLines);
 
@@ -370,6 +370,7 @@ public class ClaudeSessionTab extends TopComponent
         setIcon(ImageUtilities.loadImage(ICON, true));
         updateDisplayName(dir);
         model.addListener(this);
+        controller.setInterruptListener(this::abandonPendingRequests);
     }
 
     // -------------------------------------------------------------------------
@@ -1620,13 +1621,38 @@ public class ClaudeSessionTab extends TopComponent
     }
 
     /**
-     * Hides the embedded diff and switches back to the prompt card.
+     * Closes the requests Claude gave up on when it was interrupted. With several
+     * sessions in one directory it cannot be told which one a request is from,
+     * so they are left alone.
+     */
+    private void abandonPendingRequests() {
+        File directory = model.getWorkingDirectory();
+        if (directory == null) return;
+        for (TopComponent other : TopComponent.getRegistry().getOpened()) {
+            if (other != this && other instanceof ClaudeSessionTab tab
+                    && directory.equals(tab.getWorkingDirectory())) {
+                return;
+            }
+        }
+        io.github.nbplugins.claudecodegui.mcp.NetBeansMCPHandler.abandonHookRequests(directory.toPath());
+    }
+
+    /** The card under a request that has just been answered: a menu may be waiting there. */
+    private String cardAfterRequest() {
+        boolean menuShown = model.getActiveChoiceMenu() != null
+                && !io.github.nbplugins.claudecodegui.settings.ClaudeCodePreferences.CHOICE_MENU_HIDE_MENU.equals(
+                        io.github.nbplugins.claudecodegui.settings.ClaudeCodePreferences.getChoiceMenuFocusMode());
+        return menuShown ? CARD_CHOICE : CARD_PROMPT;
+    }
+
+    /**
+     * Hides the embedded diff and switches back to the card it covered.
      */
     public void hideEmbeddedDiff() {
         pendingDiffOnClose = null;
         if (southCard == null) return;
         // A choice menu shown in the meantime stays on top
-        if (CARD_DIFF.equals(activeCard)) switchSouthCard(CARD_PROMPT);
+        if (CARD_DIFF.equals(activeCard)) switchSouthCard(cardAfterRequest());
         if (currentDiffCard != null) {
             southCard.remove(currentDiffCard);
             currentDiffCard = null;

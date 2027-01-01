@@ -573,6 +573,31 @@ class BashFileWriteDetectorTest {
 
     @ParameterizedTest
     @ValueSource(strings = {
+        "cat > $OUT/p.patch <<'E'\nx\nE\ngit apply $OUT/p.patch",
+        "git apply --check $OUT/p.patch && git apply $OUT/p.patch",
+        "patch -p1 -i $OUT/p.patch",
+        "patch -p1 --input=$OUT/p.patch",
+        "patch src/A.java $OUT/p.patch",
+        "printf x > build/fix.patch; git apply --whitespace=nowarn build/fix.patch",
+    })
+    void asksAboutPatchFilesFromOutsideTheProject(String command) {
+        assertEquals(Verdict.ASK, classify(command, true).verdict(), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "git apply --stat $OUT/p.patch",
+        "patch --dry-run -p1 -i $OUT/p.patch",
+        "patch -p1 -i fixes/a.patch",
+        "patch -p 1 src/A.java",
+        "cd $OUT && git apply p.patch",
+    })
+    void passesProjectPatchFilesAndPatchReports(String command) {
+        assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
         "ruby -i -pe 'sub(/a/, \"b\")' src/a.rb",
         "ruby -pi -e 'sub(/a/, \"b\")' src/a.rb",
         "awk -i inplace '{print $1}' file.txt",

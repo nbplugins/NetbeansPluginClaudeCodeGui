@@ -159,6 +159,18 @@ public class DiffTabTrackerTest {
     }
 
     @Test
+    public void testAnswerHooksOfAnswersOnlyTheRequestsOfThatDirectory() {
+        DiffTabTracker.PendingHook mine = DiffTabTracker.registerUniqueHook("Command", "/work/a/");
+        DiffTabTracker.PendingHook other = DiffTabTracker.registerUniqueHook("Command", "/work/b");
+
+        DiffTabTracker.answerHooksOf(java.nio.file.Path.of("/work/a"), ASK_JSON);
+
+        assertEquals(ASK_JSON, mine.future().getNow(null));
+        assertFalse(other.future().isDone());
+        other.future().complete(ASK_JSON);
+    }
+
+    @Test
     public void testFutureCompletedDirectlyIsForgotten() {
         DiffTabTracker.PendingHook pending = DiffTabTracker.registerUniqueHook(TAB);
         pending.future().complete(ASK_JSON);
