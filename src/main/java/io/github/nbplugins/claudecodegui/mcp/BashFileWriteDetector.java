@@ -381,6 +381,7 @@ public final class BashFileWriteDetector {
         boolean sed = name.equals("sed");
         boolean inPlace = false;
         boolean scriptGiven = false;
+        boolean syntaxCheck = false;
         List<String> operands = new ArrayList<>();
         for (int i = 0; i < args.size(); i++) {
             String arg = args.get(i);
@@ -397,6 +398,7 @@ public final class BashFileWriteDetector {
                     boolean script = flag == 'e' || flag == 'f' || (!sed && flag == 'E');
                     // The rest of the argument is the value of these options
                     boolean valued = script || (sed ? flag == 'l' : "MmI".indexOf(flag) >= 0);
+                    syntaxCheck |= !sed && flag == 'c';
                     if (flag == 'i') {
                         inPlace = true; // the rest is the backup suffix
                         break;
@@ -412,6 +414,11 @@ public final class BashFileWriteDetector {
             }
         }
         if (!inPlace) return Result.PASS;
+        // perl -c edits nothing, but still runs BEGIN and CHECK blocks
+        if (syntaxCheck) {
+            boolean blocks = args.stream().anyMatch(arg -> arg.contains("BEGIN") || arg.contains("CHECK"));
+            return blocks ? new Result(Verdict.ASK, source) : Result.PASS;
+        }
         if (!scriptGiven && !operands.isEmpty()) operands.remove(0);
         Result result = Result.PASS;
         for (String file : operands) {
@@ -488,7 +495,7 @@ public final class BashFileWriteDetector {
             if (!arg.startsWith("-")) {
                 // The value of an option, as in "--env-file ./.env -e code", is not the script
                 if (js && !arg.matches(".*\\.[cm]?[jt]s")
-                        && args.subList(i + 1, args.size()).stream().anyMatch(a -> a.matches("-e|-p|-pe|--eval|--print"))) {
+                        && args.subList(i + 1, args.size()).stream().anyMatch(a -> a.matches("-e|-p|-pe|--eval(=.*)?|--print(=.*)?"))) {
                     continue;
                 }
                 file = arg;

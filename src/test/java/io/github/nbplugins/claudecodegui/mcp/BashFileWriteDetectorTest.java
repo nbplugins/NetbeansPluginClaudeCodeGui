@@ -504,4 +504,13 @@ class BashFileWriteDetectorTest {
         Files.writeString(outside.resolve("fix.sh"), "printf x > file.txt\n");
         assertNotEquals(Verdict.PASS, classify(command, true).verdict(), command);
     }
+
+    @Test
+    void handlesEqualsEvalAndPerlSyntaxCheck() {
+        assertEquals(Verdict.REJECT, verdict(
+                "node --input-type module --eval=\"import fs from 'node:fs'; fs.writeFileSync('file.txt','x')\""));
+        assertEquals(Verdict.PASS, verdict("perl -c -pi -e 's/a/b/' file.txt"));
+        assertEquals(Verdict.ASK, verdict("perl -c -pi -e 'BEGIN { unlink q(x) }' file.txt"));
+        assertEquals(Verdict.REJECT, verdict("perl -pi -e 's/c/d/' file.txt"));
+    }
 }
