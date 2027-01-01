@@ -1,7 +1,9 @@
 package io.github.nbplugins.claudecodegui.mcp;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Minimal splitter of a Bash command line into simple commands, aware of
@@ -22,6 +24,12 @@ final class ShellParser {
         boolean heredocExpands;
         String input;
         boolean piped;
+        /** Words with an unquoted glob character or variable, which may expand as a file mask. */
+        final Set<String> expandable = new HashSet<>();
+        /** Bodies of the {@code $(...)} and backtick substitutions of this command. */
+        final List<String> substitutions = new ArrayList<>();
+        /** {@code 1} marks the start of a {@code ( ... )} subshell and {@code -1} its end. */
+        int subshell;
 
         private boolean isEmpty() {
             return words.isEmpty() && outputs.isEmpty() && heredoc == null && input == null;
@@ -32,15 +40,14 @@ final class ShellParser {
 
     private enum Next { WORD, OUTPUT, INPUT, HEREDOC, HERESTRING, IGNORED }
 
-    /** Bodies of {@code $(...)} and backtick substitutions. */
-    final List<String> substitutions = new ArrayList<>();
-
     private final String source;
     private final List<Command> commands = new ArrayList<>();
     private final List<PendingHeredoc> heredocs = new ArrayList<>();
     private final StringBuilder word = new StringBuilder();
     private boolean inWord;
     private boolean wordQuoted;
+    private boolean wordExpandable;
+    private int openSubshells;
     private Command current = new Command();
     private Next next = Next.WORD;
     private boolean stripTabs;
@@ -74,7 +81,7 @@ final class ShellParser {
             } else if (c == '`') {
                 int end = source.indexOf('`', pos + 1);
                 if (end < 0) end = length;
-                substitutions.add(source.substring(pos + 1, end));
+                current.substitutions.add(source.substring(pos + 1, end));
                 append('$');
                 pos = end + 1;
             } else if (c == '#' && !inWord) {
@@ -96,13 +103,28 @@ final class ShellParser {
                 boolean pipe = c == '|' && !source.startsWith("||", pos);
                 endCommand(pipe);
                 pos += source.startsWith("||", pos) || source.startsWith("&&", pos) ? 2 : 1;
+                // The ")" of a case pattern has no matching "("
+                if (c == '(') {
+                    openSubshells++;
+                    mark(1);
+                } else if (c == ')' && openSubshells > 0) {
+                    openSubshells--;
+                    mark(-1);
+                }
             } else {
+                wordExpandable |= c == '*' || c == '?' || c == '[' || c == '$';
                 append(c);
                 pos++;
             }
         }
         endCommand(false);
         return commands;
+    }
+
+    private void mark(int subshell) {
+        Command marker = new Command();
+        marker.subshell = subshell;
+        commands.add(marker);
     }
 
     private void append(char c) {
@@ -146,7 +168,7 @@ final class ShellParser {
                 break;
             }
         }
-        substitutions.add(source.substring(pos + 2, Math.min(i, source.length())));
+        current.substitutions.add(source.substring(pos + 2, Math.min(i, source.length())));
         append('$');
         pos = i + 1;
     }
@@ -190,6 +212,8 @@ final class ShellParser {
         inWord = false;
         boolean quoted = wordQuoted;
         wordQuoted = false;
+        if (wordExpandable) current.expandable.add(text);
+        wordExpandable = false;
         switch (next) {
             case WORD -> current.words.add(text);
             case OUTPUT -> current.outputs.add(new Redirect(text));

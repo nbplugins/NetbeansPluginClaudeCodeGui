@@ -4,8 +4,11 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -93,6 +96,11 @@ public final class BashFileWriteDetector {
 
     private static final Pattern JS_WRITE = Pattern.compile(
             "\\b(writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream)\\b");
+    /** A call of a {@link #JS_WRITE} function; group 1 is the target expression. */
+    private static final Pattern JS_WRITE_CALL = Pattern.compile(
+            "\\G\\s*\\(\\s*((?:[^(),]|\\([^()]*\\))+?)\\s*[,)]");
+    /** A name listed in a destructuring or import clause, which does not write by itself. */
+    private static final Pattern JS_BINDING = Pattern.compile("\\G\\s*(,[\\w\\s,]*)?}\\s*(=|from\\b)");
     private static final Pattern JS_RISK = Pattern.compile(
             "\\bchild_process\\b|\\b(rename|unlink|rmdir|rm|cp|copyFile|mkdir|truncate|symlink)(Sync)?\\s*\\("
             + "|(?<![\\w.])eval\\s*\\(");
@@ -108,6 +116,8 @@ public final class BashFileWriteDetector {
     /** Files the command itself creates from a here-document, which may not exist yet. */
     private final Map<Path, String> heredocFiles = new HashMap<>();
     private Path dir;
+    /** Arguments of the current simple command that the shell expands as file masks. */
+    private Set<String> masks = Set.of();
 
     private BashFileWriteDetector(Path dir, Path root, boolean strict) {
         this.dir = dir;
@@ -144,7 +154,19 @@ public final class BashFileWriteDetector {
         Result result = Result.PASS;
         int loops = 0;
         ShellParser parser = new ShellParser(source);
+        Deque<Scope> subshells = new ArrayDeque<>();
         for (ShellParser.Command command : parser.parse()) {
+            if (command.subshell > 0) {
+                subshells.push(scope());
+                continue;
+            }
+            if (command.subshell < 0) {
+                restore(subshells.pop());
+                continue;
+            }
+            for (String substitution : command.substitutions) {
+                result = result.worst(subshell(substitution, depth, bulk || loops > 0));
+            }
             List<String> words = command.words;
             String first = words.isEmpty() ? "" : words.get(0);
             if (first.equals("for") || first.equals("while") || first.equals("until")) {
@@ -157,9 +179,26 @@ public final class BashFileWriteDetector {
             }
             result = result.worst(simple(command, depth, bulk || loops > 0));
         }
-        for (String substitution : parser.substitutions) {
-            result = result.worst(shell(substitution, depth + 1, bulk || loops > 0));
-        }
+        return result;
+    }
+
+    /** What a child shell may change without affecting its parent. */
+    private record Scope(Path dir, Map<String, String> variables) {}
+
+    private Scope scope() {
+        return new Scope(dir, new HashMap<>(variables));
+    }
+
+    private void restore(Scope scope) {
+        dir = scope.dir();
+        variables.clear();
+        variables.putAll(scope.variables());
+    }
+
+    private Result subshell(String source, int depth, boolean bulk) {
+        Scope parent = scope();
+        Result result = shell(source, depth + 1, bulk);
+        restore(parent);
         return result;
     }
 
@@ -187,11 +226,18 @@ public final class BashFileWriteDetector {
 
         if (command.heredoc != null && command.heredocExpands) command.heredoc = expand(command.heredoc);
 
+        Set<String> expanded = new HashSet<>();
+        for (String word : command.expandable) {
+            String value = expand(word);
+            if (GLOB.matcher(value).find()) expanded.add(value);
+        }
+        masks = expanded;
+
         Result result = Result.PASS;
         for (ShellParser.Redirect redirect : command.outputs) {
             String target = expand(redirect.target());
             if (!target.startsWith("$") && isEditedByRedirect(target)) {
-                result = result.worst(edit(bulk || GLOB.matcher(target).find()));
+                result = result.worst(edit(bulk || masks.contains(target)));
             }
             if (command.heredoc != null && !target.startsWith("$")) {
                 Path file = resolve(target);
@@ -238,7 +284,7 @@ public final class BashFileWriteDetector {
             Result result = Result.PASS;
             for (String arg : args) {
                 if (!arg.startsWith("-") && !arg.startsWith("$") && isEditedByRedirect(arg)) {
-                    result = result.worst(edit(bulk || GLOB.matcher(arg).find()));
+                    result = result.worst(edit(bulk || masks.contains(arg)));
                 }
             }
             return result;
@@ -259,13 +305,26 @@ public final class BashFileWriteDetector {
             String arg = args.get(i);
             if (arg.startsWith("--")) {
                 inPlace |= arg.startsWith("--in-place");
-            } else if (arg.length() > 1 && arg.startsWith("-")) {
-                // Only the letters before an attached value are flags, e.g. -i.bak
-                String flags = arg.substring(1).split("[^A-Za-z0-9]", 2)[0];
-                inPlace |= flags.contains("i");
-                if (flags.endsWith("e") || flags.endsWith("f") || (!sed && flags.endsWith("E"))) {
+                // --expression and --file, possibly abbreviated, with the value attached or next
+                if (sed && (arg.startsWith("--e") || arg.startsWith("--fi"))) {
                     scriptGiven = true;
-                    i++;
+                    if (arg.indexOf('=') < 0) i++;
+                }
+            } else if (arg.length() > 1 && arg.startsWith("-")) {
+                for (int k = 1; k < arg.length(); k++) {
+                    char flag = arg.charAt(k);
+                    boolean script = flag == 'e' || flag == 'f' || (!sed && flag == 'E');
+                    // The rest of the argument is the value of these options
+                    boolean valued = script || (sed ? flag == 'l' : "MmI".indexOf(flag) >= 0);
+                    if (flag == 'i') {
+                        inPlace = true; // the rest is the backup suffix
+                        break;
+                    }
+                    if (valued) {
+                        scriptGiven |= script;
+                        if (k == arg.length() - 1) i++;
+                        break;
+                    }
                 }
             } else {
                 operands.add(arg);
@@ -276,7 +335,7 @@ public final class BashFileWriteDetector {
         Result result = Result.PASS;
         for (String file : operands) {
             if (isProjectFile(file)) {
-                result = result.worst(edit(bulk || GLOB.matcher(file).find() || file.contains("{}")));
+                result = result.worst(edit(bulk || masks.contains(file) || file.contains("{}")));
             }
         }
         return result;
@@ -286,14 +345,14 @@ public final class BashFileWriteDetector {
         for (int i = 0; i < args.size(); i++) {
             String arg = args.get(i);
             if (arg.startsWith("-") && !arg.startsWith("--") && arg.contains("c")) {
-                return i + 1 < args.size() ? shell(args.get(i + 1), depth + 1, bulk) : Result.PASS;
+                return i + 1 < args.size() ? subshell(args.get(i + 1), depth, bulk) : Result.PASS;
             }
             if (!arg.startsWith("-")) {
                 String script = scriptOutsideProject(arg);
-                return script == null ? Result.PASS : shell(script, depth + 1, bulk);
+                return script == null ? Result.PASS : subshell(script, depth, bulk);
             }
         }
-        return command.heredoc == null ? Result.PASS : shell(command.heredoc, depth + 1, bulk);
+        return command.heredoc == null ? Result.PASS : subshell(command.heredoc, depth, bulk);
     }
 
     private Result interpreter(boolean js, List<String> args, ShellParser.Command command, boolean bulk) {
@@ -385,7 +444,7 @@ public final class BashFileWriteDetector {
     }
 
     private Result javaScript(String code, boolean bulk) {
-        if (JS_WRITE.matcher(code).find()) return edit(bulk || SCRIPT_BULK.matcher(code).find());
+        if (writesProjectFile(code)) return edit(bulk || SCRIPT_BULK.matcher(code).find());
         if (JS_RISK.matcher(code).find()) return new Result(Verdict.ASK, code);
         Matcher imports = JS_IMPORT.matcher(code);
         while (imports.find()) {
@@ -394,6 +453,22 @@ public final class BashFileWriteDetector {
             }
         }
         return Result.PASS;
+    }
+
+    /** Whether Node code writes a file that is not known to be outside the project. */
+    private boolean writesProjectFile(String code) {
+        Matcher write = JS_WRITE.matcher(code);
+        while (write.find()) {
+            Matcher call = JS_WRITE_CALL.matcher(code);
+            if (call.find(write.end())) {
+                String target = call.group(1);
+                // 1 and 2 are the standard output and error descriptors
+                if (!target.equals("1") && !target.equals("2") && isProjectExpression(target, code)) return true;
+            } else if (!JS_BINDING.matcher(code).find(write.end())) {
+                return true; // aliased, so the target cannot be seen
+            }
+        }
+        return false;
     }
 
     /** Whether a script expression may name a project file; only known values can rule it out. */
@@ -427,7 +502,7 @@ public final class BashFileWriteDetector {
                 }
                 value.append(text);
             } else if (term.matches("[A-Za-z_]\\w*")) {
-                Matcher assigned = Pattern.compile("(?m)(?:^|;)[ \\t]*" + term + "[ \\t]*=[ \\t]*([^=;\\n]+)")
+                Matcher assigned = Pattern.compile("(?m)(?:^|;)[ \\t]*(?:(?:const|let|var)[ \\t]+)?" + term + "[ \\t]*=[ \\t]*([^=;\\n]+)")
                         .matcher(code);
                 String inner = assigned.find() ? literalValue(assigned.group(1), code, depth + 1) : null;
                 if (inner == null) return null;

@@ -147,4 +147,53 @@ class BashFileWriteDetectorTest {
         Result result = classify("python3 - <<'E'\nimport subprocess\nsubprocess.run('x')\nE", false);
         assertEquals("import subprocess\nsubprocess.run('x')\n", result.script());
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "sed -i --expression='s/a/b/' file.txt",
+        "sed -i --expression 's/a/b/' file.txt",
+        "sed -i --file=fix.sed file.txt",
+        "sed -i -es/a/b/ file.txt",
+        "sed -ie 's/a/b/' file.txt",
+        "sed -i 's/a/b/' 'src/app/[id]/page.tsx'",
+        "sed -i 's/a/b/' src/app/\\[id\\]/page.tsx",
+        "F='src/[id].ts'; sed -i s/a/b/ \"$F\"",
+        "echo x > 'a?.txt'",
+        "printf x | tee 'src/[id].ts'",
+        "bash -c 'cd $OUT && pwd'; sed -i 's/a/b/' file.txt",
+        "(cd $OUT && pwd); sed -i s/a/b/ file.txt",
+        "x=$(cd $OUT && pwd); sed -i s/a/b/ file.txt",
+        "echo $(sed -i s/a/b/ file.txt); cd $OUT",
+        "case x in a) ls;; esac; sed -i s/a/b/ file.txt",
+        "node -e \"const p = 'a.txt'; require('fs').writeFileSync(p, 'x')\"",
+        "node -e \"require('fs').writeFileSync(target, 'x')\"",
+        "node -e \"const w = require('fs').writeFileSync; w('a.txt', 'x')\"",
+    })
+    void rejectsEditsThatNeedShellSemantics(String command) {
+        assertEquals(Verdict.REJECT, verdict(command), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "node -e \"require('fs').writeFileSync('$OUT/report.json', '{}')\"",
+        "node -e \"const p = '$OUT/r'; require('fs').appendFileSync(p, 'x')\"",
+        "node -e \"const {writeFileSync} = require('fs'); writeFileSync('$OUT/r', 'x')\"",
+        "node -e \"require('fs').writeFileSync(1, 'x')\"",
+        "(cd $OUT && echo x > y.txt)",
+        "bash -c 'cd $OUT; sed -i s/a/b/ file.txt'",
+        "perl -MList::Util -e 'print 1' file.txt",
+    })
+    void passesWritesOutsideProject(String command) {
+        assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "sed -i s/a/b/ 'src/[id]'/*.tsx",
+        "F='*.java'; sed -i s/a/b/ $F",
+    })
+    void unquotedMasksStayBulk(String command) {
+        assertEquals(Verdict.PASS, classify(command, false).verdict(), command);
+        assertEquals(Verdict.REJECT, classify(command, true).verdict(), command);
+    }
 }
