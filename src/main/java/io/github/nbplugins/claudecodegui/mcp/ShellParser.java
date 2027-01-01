@@ -1,8 +1,6 @@
 package io.github.nbplugins.claudecodegui.mcp;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -33,8 +31,6 @@ final class ShellParser {
         final Set<String> expandable = new HashSet<>();
         /** Bodies of the {@code $(...)} and backtick substitutions of this command. */
         final List<String> substitutions = new ArrayList<>();
-        /** {@code 1} marks the start of a {@code ( ... )} subshell and {@code -1} its end. */
-        int subshell;
         /** {@code &&} or {@code ||} if the command runs depending on the previous one. */
         String joinedBy;
         /** Whether the command is part of a pipeline, so it runs in a child shell. */
@@ -57,9 +53,8 @@ final class ShellParser {
     private boolean wordQuoted;
     private boolean wordExpandable;
     private int openSubshells;
-    /** Index of the first command of the current {@code &&}/{@code ||} list, per subshell level. */
-    private final Deque<Integer> outerListStarts = new ArrayDeque<>();
-    private int listStart;
+    /** Whether there is a {@code ( ... )} subshell or a background command. */
+    boolean structured;
     private Command current = new Command();
     private Next next = Next.WORD;
     private boolean stripTabs;
@@ -100,8 +95,6 @@ final class ShellParser {
                 pos++;
             } else if (c == '\n') {
                 endCommand(false);
-                // A line ending in an operator continues the list
-                if (current.joinedBy == null && !current.piped) listStart = commands.size();
                 pos++;
                 readHeredocs();
             } else if (c == '>' || c == '<' || (c == '&' && source.startsWith("&>", pos))) {
@@ -118,12 +111,7 @@ final class ShellParser {
                     commands.get(commands.size() - 1).inPipeline = true;
                     current.inPipeline = true;
                 }
-                if (background) {
-                    // The whole list before "&" runs in a child shell
-                    commands.add(listStart, marker(1));
-                    commands.add(marker(-1));
-                }
-                if (background || c == ';') listStart = commands.size();
+                structured |= background;
                 if (source.startsWith("||", pos) || source.startsWith("&&", pos)) {
                     current.joinedBy = source.substring(pos, pos + 2);
                 }
@@ -131,13 +119,9 @@ final class ShellParser {
                 // The ")" of a case pattern has no matching "("
                 if (c == '(') {
                     openSubshells++;
-                    commands.add(marker(1));
-                    outerListStarts.push(listStart);
-                    listStart = commands.size();
                 } else if (c == ')' && openSubshells > 0) {
                     openSubshells--;
-                    commands.add(marker(-1));
-                    listStart = outerListStarts.pop();
+                    structured = true;
                 }
             } else {
                 wordExpandable |= c == '*' || c == '?' || c == '[' || c == '$';
@@ -147,12 +131,6 @@ final class ShellParser {
         }
         endCommand(false);
         return commands;
-    }
-
-    private static Command marker(int subshell) {
-        Command marker = new Command();
-        marker.subshell = subshell;
-        return marker;
     }
 
     private void append(char c) {

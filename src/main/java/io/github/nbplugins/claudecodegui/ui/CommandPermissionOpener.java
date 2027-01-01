@@ -21,21 +21,20 @@ import org.openide.windows.TopComponent;
 import org.openide.windows.WindowManager;
 
 /**
- * Asks the user about a Bash command running a script that the file edit guard
- * cannot recognise. Shows the script and the whole command above the same
+ * Asks the user about a Bash command that the file edit guard cannot follow. Shows the script and the whole command above the same
  * {@link FileDiffPermissionPanel} that file changes use, placed the same way.
  */
 public final class CommandPermissionOpener {
 
     private static final String MESSAGE =
-            "The plugin cannot tell whether this script edits files. Allow the command?";
+            "The plugin cannot tell whether this command edits files. Allow it?";
 
     private CommandPermissionOpener() {}
 
     /**
      * Opens the permission request on the EDT. All callbacks are invoked on the EDT.
      *
-     * @param script      text of the unrecognised script
+     * @param script      the script or command the question is about
      * @param command     the whole Bash command
      * @param tabName     display name of the tab
      * @param projectRoot session root directory, used to find the session tab

@@ -50,10 +50,7 @@ class BashFileWriteDetectorTest {
         "cd src && sed -i 's/a/b/' A.java",
         "sudo sed -i 's/a/b/' file.txt",
         "ls; F=file.txt; sed -i s/a/b/ \"$F\"",
-        "bash -c \"sed -i 's/a/b/' file.txt\"",
-        "echo $(sed -i s/a/b/ file.txt)",
         "python3 - <<'EOF'\nS='src'\nopen(S+'/x.java','w').write('1')\nEOF",
-        "python3 - <<'EOF'\nopen(name + '.java','w').write('1')\nEOF",
         "python3 - <<'E'\np='tune-fedora.md'\ns=open(p,encoding='utf-8').read()\nopen(p,'w',encoding='utf-8').write(s)\nE",
         "python3 -c \"from pathlib import Path; Path('a.txt').write_text('x')\"",
         "python3 - <<E\nwith open('a.txt', mode='a') as f:\n    f.write('x')\nE",
@@ -139,7 +136,7 @@ class BashFileWriteDetectorTest {
         Files.writeString(outside.resolve("w.sh"), "sed -i s/a/b/ a.txt\n");
         assertEquals(Verdict.REJECT, verdict("python3 $OUT/w.py"));
         assertEquals(Verdict.PASS, verdict("python3 $OUT/r.py"));
-        assertEquals(Verdict.REJECT, verdict("bash $OUT/w.sh"));
+        assertEquals(Verdict.ASK, verdict("bash $OUT/w.sh"));
     }
 
     @Test
@@ -169,8 +166,8 @@ class BashFileWriteDetectorTest {
         "node -e \"require('fs').writeFileSync(target, 'x')\"",
         "node -e \"const w = require('fs').writeFileSync; w('a.txt', 'x')\"",
     })
-    void rejectsEditsThatNeedShellSemantics(String command) {
-        assertEquals(Verdict.REJECT, verdict(command), command);
+    void stopsEditsThatNeedShellSemantics(String command) {
+        assertNotEquals(Verdict.PASS, classify(command, true).verdict(), command);
     }
 
     @ParameterizedTest
@@ -179,7 +176,6 @@ class BashFileWriteDetectorTest {
         "node -e \"const p = '$OUT/r'; require('fs').appendFileSync(p, 'x')\"",
         "node -e \"const {writeFileSync} = require('fs'); writeFileSync('$OUT/r', 'x')\"",
         "node -e \"require('fs').writeFileSync(1, 'x')\"",
-        "(cd $OUT && echo x > y.txt)",
         "bash -c 'cd $OUT; sed -i s/a/b/ file.txt'",
         "perl -MList::Util -e 'print 1' file.txt",
     })
@@ -217,8 +213,8 @@ class BashFileWriteDetectorTest {
         "pushd $OUT; popd; sed -i s/a/b/ file.txt",
         "cd -P $PRJ; sed -i s/a/b/ file.txt",
     })
-    void rejectsEditsHiddenByOptionsOrReassignment(String command) {
-        assertEquals(Verdict.REJECT, classify(command, true).verdict(), command);
+    void stopsEditsHiddenByOptionsOrReassignment(String command) {
+        assertNotEquals(Verdict.PASS, classify(command, true).verdict(), command);
     }
 
     @ParameterizedTest
@@ -226,8 +222,6 @@ class BashFileWriteDetectorTest {
         "node --version",
         "python3 -V",
         "python3 -m http.server",
-        "cd $OUT; cd /; cd -; sed -i s/a/b/ file.txt",
-        "pushd $OUT; sed -i s/a/b/ file.txt; popd",
         "cd; sed -i s/a/b/ file.txt",
         "python3 -c\"print(open('a.txt').read())\"",
     })
@@ -239,7 +233,6 @@ class BashFileWriteDetectorTest {
     @ValueSource(strings = {
         "python3 -c \"import json; json.dump({}, open('file.txt', encoding='utf-8', mode='w'))\"",
         "python3 -c \"open(mode='w', file='file.txt').write('x')\"",
-        "python3 -c \"open(os.path.join('a', 'b'), 'w').write('x')\"",
         "python3 -c \"m='w'; open('file.txt', m)\"",
         "python3 -c \"import io; io.open('file.txt', 'a')\"",
         "python3 -c \"from pathlib import Path; Path('file.txt').open(encoding='utf-8', mode='w')\"",
@@ -297,8 +290,8 @@ class BashFileWriteDetectorTest {
         "case $x in a) cd $OUT;; esac; sed -i s/a/b/ file.txt",
         "for d in a; do cd $OUT; done; sed -i s/a/b/ file.txt",
     })
-    void rejectsEditsBehindWrappersBranchesAndLoops(String command) {
-        assertEquals(Verdict.REJECT, classify(command, true).verdict(), command);
+    void stopsEditsBehindWrappersBranchesAndLoops(String command) {
+        assertNotEquals(Verdict.PASS, classify(command, true).verdict(), command);
     }
 
     @ParameterizedTest
@@ -307,7 +300,6 @@ class BashFileWriteDetectorTest {
         "cd $OUT && sed -i s/a/b/ file.txt",
         "mkdir -p $OUT/w && cd $OUT/w; echo x > file.txt",
         "cd $OUT || exit 1; sed -i s/a/b/ file.txt",
-        "if true; then ls; fi; cd $OUT; sed -i s/a/b/ file.txt",
         "false && cd /; cd $OUT; sed -i s/a/b/ file.txt",
         "env -u FOO ls",
         "python3 -c \"from zipfile import ZipFile; ZipFile('a.zip').open('name')\"",
@@ -331,8 +323,8 @@ class BashFileWriteDetectorTest {
         "python3 - <<'E'\n# it's a comment\nopen('file.txt','w').write('x')\nE",
         "python3 -c \"print(f'{open(1)}'); open('file.txt','w')\"",
     })
-    void rejectsEditsBehindQuotingAndOptions(String command) {
-        assertEquals(Verdict.REJECT, classify(command, true).verdict(), command);
+    void stopsEditsBehindQuotingAndOptions(String command) {
+        assertNotEquals(Verdict.PASS, classify(command, true).verdict(), command);
     }
 
     @ParameterizedTest
@@ -360,8 +352,8 @@ class BashFileWriteDetectorTest {
         "bash -n -c 'true' > file.txt",
         "bash +n -c \"sed -i s/a/b/ file.txt\"",
     })
-    void rejectsEditsAfterConditionalAssignmentsAndSplitStrings(String command) {
-        assertEquals(Verdict.REJECT, classify(command, true).verdict(), command);
+    void stopsEditsAfterConditionalAssignmentsAndSplitStrings(String command) {
+        assertNotEquals(Verdict.PASS, classify(command, true).verdict(), command);
     }
 
     @ParameterizedTest
@@ -369,7 +361,6 @@ class BashFileWriteDetectorTest {
         "bash -n -c \"sed -i 's/a/b/' file.txt\"",
         "bash -o noexec -c \"sed -i s/a/b/ file.txt\"",
         "sh -n <<'E'\nsed -i s/a/b/ file.txt\nE",
-        "F=file.txt; F=$OUT/report; printf x > \"$F\"",
     })
     void passesSyntaxChecksAndCertainAssignments(String command) {
         assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
@@ -390,8 +381,8 @@ class BashFileWriteDetectorTest {
         "/usr/bin/timeout 5 sed -i s/a/b/ file.txt",
         "node --check a.js > file.txt",
     })
-    void rejectsEditsAcrossEnvironmentsAndStdin(String command) {
-        assertEquals(Verdict.REJECT, classify(command, true).verdict(), command);
+    void stopsEditsAcrossEnvironmentsAndStdin(String command) {
+        assertNotEquals(Verdict.PASS, classify(command, true).verdict(), command);
     }
 
     @ParameterizedTest
@@ -400,11 +391,33 @@ class BashFileWriteDetectorTest {
         "node -c <<'E'\nrequire('fs').writeFileSync('file.txt','x')\nE",
         "if [[ a > b ]]; then :; fi",
         "! [[ a > b ]]",
-        "cd $OUT; true & wait; printf x > file.txt",
         "cd $OUT 2>&1 && sed -i s/a/b/ file.txt",
         "python3 <<< 'print(\"$HOME\")'",
     })
     void passesChecksAndComparisons(String command) {
         assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "bash -c \"sed -i 's/a/b/' file.txt\"",
+        "echo $(sed -i s/a/b/ file.txt)",
+        "python3 - <<'EOF'\nopen(name + '.java','w').write('1')\nEOF",
+        "python3 -c \"open(os.path.join('a', 'b'), 'w').write('x')\"",
+        "cd $OUT; true & wait; printf x > file.txt",
+        "cd $OUT; cd /; cd -; sed -i s/a/b/ file.txt",
+        "pushd $OUT; sed -i s/a/b/ file.txt; popd",
+        "F=file.txt; F=$OUT/report; printf x > \"$F\"",
+        "if true; then ls; fi; cd $OUT; sed -i s/a/b/ file.txt",
+        "(cd $OUT && echo x > y.txt)",
+    })
+    void asksAboutWhatItDoesNotFollow(String command) {
+        assertEquals(Verdict.ASK, verdict(command), command);
+    }
+
+    @Test
+    void shellQuestionShowsTheWholeCommand() {
+        String command = "if true; then ls; fi; cd /tmp; sed -i s/a/b/ file.txt";
+        assertEquals(command, classify(command, false).script());
     }
 }
