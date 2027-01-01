@@ -129,12 +129,23 @@ class ClaudeStateFileTest {
     }
 
     @Test
-    void ownLockIsReleasedEvenOnFailure() throws IOException {
-        Path file = Files.writeString(dir.resolve(".claude.json"), "broken");
+    @DisabledOnOs(OS.WINDOWS) // symlinks and POSIX permissions
+    void ownLockIsReleasedWhenTheWriteFails() throws IOException {
+        // The lock is made beside the link, the new content beside the target
+        Path readOnly = Files.createDirectory(dir.resolve("target"));
+        Path target = Files.writeString(readOnly.resolve("real.json"), "{\"a\":1}");
+        Path link = Files.createSymbolicLink(dir.resolve(".claude.json"), target);
+        assertTrue(readOnly.toFile().setWritable(false));
+        try {
+            org.junit.jupiter.api.Assumptions.assumeFalse(Files.isWritable(readOnly)); // root
 
-        assertThrows(IOException.class, () -> ClaudeStateFile.hideDiffPanel(file));
+            assertThrows(IOException.class, () -> ClaudeStateFile.hideDiffPanel(link));
 
-        assertFalse(Files.exists(dir.resolve(".claude.json.lock")));
+            assertFalse(Files.exists(dir.resolve(".claude.json.lock")));
+            assertEquals("{\"a\":1}", Files.readString(target));
+        } finally {
+            readOnly.toFile().setWritable(true);
+        }
     }
 
     @Test
