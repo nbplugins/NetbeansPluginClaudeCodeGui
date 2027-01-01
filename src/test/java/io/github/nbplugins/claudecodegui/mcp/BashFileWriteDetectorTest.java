@@ -491,4 +491,17 @@ class BashFileWriteDetectorTest {
     void passesProjectScriptsAndHarmlessInput(String command) {
         assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "node --env-file ./.env -e \"require('fs').writeFileSync('file.txt','x')\"",
+        "bash -o errexit < $OUT/fix.sh",
+        "cat $OUT/fix.sh | bash -eo errexit",
+        "bash -O extglob < $OUT/fix.sh",
+        "bash +o history -c \"echo>file.txt\"",
+    })
+    void stopsEditsBehindOptionValues(String command) throws IOException {
+        Files.writeString(outside.resolve("fix.sh"), "printf x > file.txt\n");
+        assertNotEquals(Verdict.PASS, classify(command, true).verdict(), command);
+    }
 }

@@ -423,24 +423,37 @@ public final class BashFileWriteDetector {
 
     /** The command strings, outside scripts and here-document of a nested shell. */
     private Result nestedShell(List<String> args, ShellParser.Command command, int depth, boolean bulk) {
-        for (String arg : args) {
-            // A syntax check runs nothing
-            if (arg.matches("-[A-Za-z]*n[A-Za-z]*|noexec")) return Result.PASS;
-            if (!arg.startsWith("-") && !arg.startsWith("+") && !arg.endsWith("pipefail")) break;
+        List<String> operands = new ArrayList<>();
+        boolean commandString = false;
+        boolean standardInput = false;
+        for (int i = 0; i < args.size(); i++) {
+            String arg = args.get(i);
+            if (arg.equals("--rcfile") || arg.equals("--init-file")) {
+                i++;
+            } else if (arg.matches("[-+][A-Za-z]+")) {
+                commandString |= arg.startsWith("-") && arg.indexOf('c') > 0;
+                standardInput |= arg.startsWith("-") && arg.indexOf('s') > 0;
+                // A syntax check runs nothing
+                if (arg.startsWith("-") && arg.indexOf('n') > 0) return Result.PASS;
+                // -o and -O are followed by the name of an option
+                if (arg.endsWith("o") || arg.endsWith("O")) {
+                    i++;
+                    if (arg.startsWith("-") && i < args.size() && args.get(i).equals("noexec")) return Result.PASS;
+                }
+            } else if (!arg.startsWith("-")) {
+                operands.add(arg);
+            }
         }
+
         Result result = command.heredoc == null ? Result.PASS : nested(command.heredoc, dirKnown, depth, bulk);
-        boolean commandString = args.stream().anyMatch(arg -> arg.matches("-[A-Za-z]*c[A-Za-z]*"));
-        for (String arg : args) {
-            if (arg.startsWith("-")) continue;
-            String script = scriptOutsideProject(arg);
+        for (String operand : operands) {
+            String script = scriptOutsideProject(operand);
             // With -c an operand is shell source, whatever it looks like
-            if (script == null && (commandString || arg.contains(" "))) script = arg;
+            if (script == null && (commandString || operand.contains(" "))) script = operand;
             if (script != null) result = result.worst(nested(script, dirKnown, depth, bulk));
         }
-        // Without -c or a script operand, or with -s, the commands come from standard input
-        boolean standardInput = !commandString && (args.stream().anyMatch(arg -> arg.matches("-[A-Za-z]*s[A-Za-z]*"))
-                || args.stream().allMatch(arg -> arg.startsWith("-") || arg.startsWith("+") || arg.equals("pipefail")));
-        if (standardInput && command.heredoc == null) {
+        // With -s, or without -c and a script operand, the commands come from standard input
+        if (!commandString && (standardInput || operands.isEmpty()) && command.heredoc == null) {
             result = result.worst(redirectedScript(command, depth, bulk));
         }
         return result;
@@ -473,8 +486,8 @@ public final class BashFileWriteDetector {
                 break;
             }
             if (!arg.startsWith("-")) {
-                // The value of an option, as in "--input-type module -e code", is not the script
-                if (js && !arg.contains("/") && !arg.matches(".*\\.[cm]?[jt]s")
+                // The value of an option, as in "--env-file ./.env -e code", is not the script
+                if (js && !arg.matches(".*\\.[cm]?[jt]s")
                         && args.subList(i + 1, args.size()).stream().anyMatch(a -> a.matches("-e|-p|-pe|--eval|--print"))) {
                     continue;
                 }
