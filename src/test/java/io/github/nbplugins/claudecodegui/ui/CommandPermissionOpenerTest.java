@@ -17,4 +17,14 @@ class CommandPermissionOpenerTest {
         assertEquals(0, CommandPermissionOpener.closestDirectory("/repo/elsewhere", directories));
         assertEquals(-1, CommandPermissionOpener.closestDirectory("/none", directories));
     }
+
+    @Test
+    void prefersARunningSessionOverAStoppedTabOfTheDirectory() {
+        List<File> directories = List.of(new File("/repo"), new File("/repo"), new File("/repo/sub"));
+        List<Boolean> active = List.of(false, true, false);
+        assertEquals(1, CommandPermissionOpener.closestSession("/repo", directories, active));
+        assertEquals(1, CommandPermissionOpener.closestSession("/repo/sub", directories, active));
+        assertEquals(2, CommandPermissionOpener.closestSession("/repo/sub", directories,
+                List.of(false, false, false)), "with nothing running a stopped tab still serves");
+    }
 }

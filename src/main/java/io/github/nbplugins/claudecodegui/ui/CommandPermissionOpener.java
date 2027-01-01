@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.stream.IntStream;
 import javax.swing.BorderFactory;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
@@ -136,8 +137,19 @@ public final class CommandPermissionOpener {
                 directories.add(tab.getWorkingDirectory());
             }
         }
-        int index = closestDirectory(projectRoot, directories);
+        int index = closestSession(projectRoot, directories,
+                tabs.stream().map(ClaudeSessionTab::isSessionActive).toList());
         return index < 0 ? null : tabs.get(index);
+    }
+
+    /**
+     * As {@link #closestDirectory}, choosing among the running sessions first: a
+     * stopped tab keeps its directory but cannot have sent the request.
+     */
+    static int closestSession(String sessionRoot, List<File> directories, List<Boolean> active) {
+        List<Integer> running = IntStream.range(0, directories.size()).filter(active::get).boxed().toList();
+        int index = closestDirectory(sessionRoot, running.stream().map(directories::get).toList());
+        return index >= 0 ? running.get(index) : closestDirectory(sessionRoot, directories);
     }
 
     /**
