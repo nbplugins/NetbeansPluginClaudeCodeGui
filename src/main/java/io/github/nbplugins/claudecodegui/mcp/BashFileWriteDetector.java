@@ -1,0 +1,480 @@
+package io.github.nbplugins.claudecodegui.mcp;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Heuristically decides whether a Bash command edits project files, so that
+ * Claude can be told to use Edit/Write and the IDE can show a diff.
+ *
+ * <p>This corrects a habit of the model; it is not a security barrier. Writes
+ * made by project scripts, modules and other programs are not detected.
+ */
+public final class BashFileWriteDetector {
+
+    /** What to do with a command, ordered from least to most restrictive. */
+    public enum Verdict {
+        /** Leave the command to Claude Code's normal permission flow. */
+        PASS,
+        /** The command runs a script the detector cannot judge: ask the user. */
+        ASK,
+        /** The command edits a project file. */
+        REJECT
+    }
+
+    /**
+     * Classification of a command.
+     *
+     * @param verdict what to do
+     * @param script  text of the unrecognised script for {@link Verdict#ASK}, otherwise {@code null}
+     */
+    public record Result(Verdict verdict, String script) {
+        private static final Result PASS = new Result(Verdict.PASS, null);
+        private static final Result REJECT = new Result(Verdict.REJECT, null);
+
+        private Result worst(Result other) {
+            return other.verdict.compareTo(verdict) > 0 ? other : this;
+        }
+    }
+
+    /** Nesting limit for {@code bash -c}, command substitutions and shell scripts. */
+    private static final int MAX_DEPTH = 4;
+    private static final long MAX_SCRIPT_BYTES = 200_000;
+
+    private static final Set<String> SHELLS = Set.of("bash", "sh", "zsh", "dash");
+    private static final Pattern PYTHON = Pattern.compile("python(\\d(\\.\\d+)?)?");
+    private static final Set<String> PREFIXES = Set.of(
+            "sudo", "env", "nohup", "nice", "time", "command", "exec", "stdbuf", "setsid",
+            "do", "then", "else", "elif", "if", "!", "{", "}");
+    private static final Pattern ASSIGNMENT = Pattern.compile("([A-Za-z_]\\w*)=(.*)", Pattern.DOTALL);
+    private static final Pattern VARIABLE = Pattern.compile("\\$(?:\\{([A-Za-z_]\\w*)}|([A-Za-z_]\\w*))");
+    private static final Pattern GLOB = Pattern.compile("[*?]|\\[.+]");
+
+    private static final Pattern STRING_LITERAL = Pattern.compile("([rfbu]{0,2})(['\"])([^'\"]*)\\2");
+    private static final Pattern F_STRING_FIELD = Pattern.compile("\\{([A-Za-z_]\\w*)}");
+
+    // --- script analysis ---------------------------------------------------
+
+    private static final Pattern SCRIPT_BULK = Pattern.compile(
+            "\\b(glob|iglob|rglob|walk|iterdir|listdir|scandir|readdir|readdirSync)\\s*\\(");
+
+    /** {@code open(target, 'w')}; group 1 is the target expression. */
+    private static final Pattern PY_OPEN_WRITE = Pattern.compile(
+            "\\bopen\\s*\\(\\s*((?:[^(),]|\\([^()]*\\))+?)\\s*,\\s*(?:mode\\s*=\\s*)?['\"][rbtU]*[wax+][rbtU+]*['\"]");
+    /** {@code path.write_text(...)}; group 1 is the literal of {@code Path('literal')}, if any. */
+    private static final Pattern PY_PATH_WRITE = Pattern.compile(
+            "(?:\\bPath\\(\\s*(['\"][^'\"]*['\"])\\s*\\))?\\s*\\.\\s*(?:write_text|write_bytes)\\s*\\(");
+    private static final Pattern PY_OTHER_WRITE = Pattern.compile(
+            "\\.open\\s*\\(\\s*(?:mode\\s*=\\s*)?['\"][rbt]*[wax+]|\\binplace\\s*=\\s*(True|1)\\b");
+    private static final Pattern PY_RISK = Pattern.compile(
+            "\\bsubprocess\\b|\\bshutil\\b|\\bos\\s*\\.\\s*(system|popen|exec\\w*|spawn\\w*|rename|renames|replace"
+            + "|remove|unlink|rmdir|removedirs|mkdir|makedirs|symlink|link|truncate|chmod|write|open)\\b"
+            + "|\\.(rename|unlink|rmdir|mkdir|touch|symlink_to|hardlink_to|extract|extractall)\\s*\\("
+            + "|(?<![\\w.])(exec|eval|compile|__import__)\\s*\\("
+            + "|(?<!sys\\.stdout)(?<!sys\\.stderr)\\.write(lines)?\\s*\\(");
+    private static final Pattern PY_IMPORT = Pattern.compile(
+            "(?m)(?:^|;)[ \\t]*(?:from[ \\t]+([\\w.]+)[ \\t]+import\\b|import[ \\t]+([\\w.]+(?:[ \\t]+as[ \\t]+\\w+)?"
+            + "(?:[ \\t]*,[ \\t]*[\\w.]+(?:[ \\t]+as[ \\t]+\\w+)?)*))");
+    private static final Set<String> PY_SAFE_MODULES = Set.of(
+            "__future__", "argparse", "ast", "base64", "bisect", "collections", "configparser", "copy", "csv",
+            "dataclasses", "datetime", "difflib", "enum", "fileinput", "fnmatch", "functools", "glob",
+            "hashlib", "heapq", "html", "io", "itertools", "json", "math", "operator", "os", "os.path",
+            "pathlib", "pprint", "random", "re", "statistics", "string", "struct", "sys", "textwrap",
+            "time", "tomllib", "typing", "unicodedata", "urllib.parse", "uuid", "xml", "zipfile", "zlib");
+
+    private static final Pattern JS_WRITE = Pattern.compile(
+            "\\b(writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream)\\b");
+    private static final Pattern JS_RISK = Pattern.compile(
+            "\\bchild_process\\b|\\b(rename|unlink|rmdir|rm|cp|copyFile|mkdir|truncate|symlink)(Sync)?\\s*\\("
+            + "|(?<![\\w.])eval\\s*\\(");
+    private static final Pattern JS_IMPORT = Pattern.compile(
+            "(?:\\brequire\\s*\\(|\\bimport\\s*\\(|\\bfrom)\\s*['\"]([^'\"]+)['\"]");
+    private static final Set<String> JS_SAFE_MODULES = Set.of(
+            "assert", "crypto", "events", "fs", "fs/promises", "os", "path", "querystring",
+            "readline", "stream", "url", "util", "zlib");
+
+    private final Path root;
+    private final boolean strict;
+    private final Map<String, String> variables = new HashMap<>();
+    /** Files the command itself creates from a here-document, which may not exist yet. */
+    private final Map<Path, String> heredocFiles = new HashMap<>();
+    private Path dir;
+
+    private BashFileWriteDetector(Path dir, Path root, boolean strict) {
+        this.dir = dir;
+        this.root = root;
+        this.strict = strict;
+        variables.put("HOME", System.getProperty("user.home"));
+        variables.put("TMPDIR", "/tmp");
+    }
+
+    /**
+     * Classifies a Bash command.
+     *
+     * @param command     the command line, possibly compound and with here-documents
+     * @param cwd         directory the command runs in
+     * @param projectRoot root directory of the session's project
+     * @param strict      {@code true} to reject bulk edits too
+     * @return the classification
+     */
+    public static Result classify(String command, String cwd, String projectRoot, boolean strict) {
+        if (command == null || projectRoot == null) return Result.PASS;
+        try {
+            Path root = Path.of(projectRoot).toAbsolutePath().normalize();
+            Path dir = cwd == null ? root : Path.of(cwd).toAbsolutePath().normalize();
+            return new BashFileWriteDetector(dir, root, strict).shell(command, 0, false);
+        } catch (InvalidPathException e) {
+            return Result.PASS;
+        }
+    }
+
+    // --- shell level -------------------------------------------------------
+
+    private Result shell(String source, int depth, boolean bulk) {
+        if (depth > MAX_DEPTH) return Result.PASS;
+        Result result = Result.PASS;
+        int loops = 0;
+        ShellParser parser = new ShellParser(source);
+        for (ShellParser.Command command : parser.parse()) {
+            List<String> words = command.words;
+            String first = words.isEmpty() ? "" : words.get(0);
+            if (first.equals("for") || first.equals("while") || first.equals("until")) {
+                loops++;
+                continue;
+            }
+            if (first.equals("done")) {
+                loops = Math.max(0, loops - 1);
+                continue;
+            }
+            result = result.worst(simple(command, depth, bulk || loops > 0));
+        }
+        for (String substitution : parser.substitutions) {
+            result = result.worst(shell(substitution, depth + 1, bulk || loops > 0));
+        }
+        return result;
+    }
+
+    private Result simple(ShellParser.Command command, int depth, boolean bulk) {
+        if (!command.words.isEmpty() && command.words.get(0).equals("[[")) return Result.PASS;
+
+        List<String> words = new ArrayList<>();
+        for (String word : command.words) words.add(expand(word));
+        while (!words.isEmpty()) {
+            Matcher assignment = ASSIGNMENT.matcher(words.get(0));
+            if (assignment.matches()) {
+                variables.put(assignment.group(1), assignment.group(2));
+                words.remove(0);
+            } else if (PREFIXES.contains(words.get(0))) {
+                words.remove(0);
+                while (!words.isEmpty() && words.get(0).startsWith("-")) words.remove(0);
+            } else if (words.get(0).equals("timeout")) {
+                words.remove(0);
+                while (!words.isEmpty() && (words.get(0).startsWith("-")
+                        || words.get(0).matches("\\d+(\\.\\d+)?[smhd]?"))) words.remove(0);
+            } else {
+                break;
+            }
+        }
+
+        if (command.heredoc != null && command.heredocExpands) command.heredoc = expand(command.heredoc);
+
+        Result result = Result.PASS;
+        for (ShellParser.Redirect redirect : command.outputs) {
+            String target = expand(redirect.target());
+            if (!target.startsWith("$") && isEditedByRedirect(target)) {
+                result = result.worst(edit(bulk || GLOB.matcher(target).find()));
+            }
+            if (command.heredoc != null && !target.startsWith("$")) {
+                Path file = resolve(target);
+                if (file != null) heredocFiles.put(file, command.heredoc);
+            }
+        }
+        return words.isEmpty() ? result : result.worst(program(words, command, depth, bulk));
+    }
+
+    private Result program(List<String> words, ShellParser.Command command, int depth, boolean bulk) {
+        String name = words.get(0).substring(words.get(0).lastIndexOf('/') + 1);
+        List<String> args = words.subList(1, words.size());
+
+        if (name.equals("cd")) {
+            Path target = args.isEmpty() ? null : resolve(args.get(0));
+            if (target != null) dir = target;
+            return Result.PASS;
+        }
+        if (name.equals("xargs")) {
+            int i = 0;
+            while (i < args.size() && args.get(i).startsWith("-")) {
+                i += args.get(i).matches("-[IaEnPLsd]") ? 2 : 1;
+            }
+            if (i >= args.size()) return Result.PASS;
+            List<String> rest = new ArrayList<>(args.subList(i, args.size()));
+            rest.add("*");
+            return program(rest, command, depth, true);
+        }
+        if (name.equals("find")) {
+            Result result = Result.PASS;
+            for (int i = 0; i < args.size(); i++) {
+                if (!args.get(i).startsWith("-exec") && !args.get(i).startsWith("-ok")) continue;
+                int end = i + 1;
+                while (end < args.size() && !args.get(end).equals(";") && !args.get(end).equals("+")) end++;
+                if (end > i + 1) {
+                    result = result.worst(program(args.subList(i + 1, end), command, depth, true));
+                }
+                i = end;
+            }
+            return result;
+        }
+        if (name.equals("sed") || name.equals("perl")) return inPlace(name, args, bulk);
+        if (name.equals("tee")) {
+            Result result = Result.PASS;
+            for (String arg : args) {
+                if (!arg.startsWith("-") && !arg.startsWith("$") && isEditedByRedirect(arg)) {
+                    result = result.worst(edit(bulk || GLOB.matcher(arg).find()));
+                }
+            }
+            return result;
+        }
+        if (SHELLS.contains(name)) return nestedShell(args, command, depth, bulk);
+        if (PYTHON.matcher(name).matches()) return interpreter(false, args, command, bulk);
+        if (name.equals("node") || name.equals("nodejs")) return interpreter(true, args, command, bulk);
+        return Result.PASS;
+    }
+
+    /** {@code sed -i} and {@code perl -i}. */
+    private Result inPlace(String name, List<String> args, boolean bulk) {
+        boolean sed = name.equals("sed");
+        boolean inPlace = false;
+        boolean scriptGiven = false;
+        List<String> operands = new ArrayList<>();
+        for (int i = 0; i < args.size(); i++) {
+            String arg = args.get(i);
+            if (arg.startsWith("--")) {
+                inPlace |= arg.startsWith("--in-place");
+            } else if (arg.length() > 1 && arg.startsWith("-")) {
+                // Only the letters before an attached value are flags, e.g. -i.bak
+                String flags = arg.substring(1).split("[^A-Za-z0-9]", 2)[0];
+                inPlace |= flags.contains("i");
+                if (flags.endsWith("e") || flags.endsWith("f") || (!sed && flags.endsWith("E"))) {
+                    scriptGiven = true;
+                    i++;
+                }
+            } else {
+                operands.add(arg);
+            }
+        }
+        if (!inPlace) return Result.PASS;
+        if (!scriptGiven && !operands.isEmpty()) operands.remove(0);
+        Result result = Result.PASS;
+        for (String file : operands) {
+            if (isProjectFile(file)) {
+                result = result.worst(edit(bulk || GLOB.matcher(file).find() || file.contains("{}")));
+            }
+        }
+        return result;
+    }
+
+    private Result nestedShell(List<String> args, ShellParser.Command command, int depth, boolean bulk) {
+        for (int i = 0; i < args.size(); i++) {
+            String arg = args.get(i);
+            if (arg.startsWith("-") && !arg.startsWith("--") && arg.contains("c")) {
+                return i + 1 < args.size() ? shell(args.get(i + 1), depth + 1, bulk) : Result.PASS;
+            }
+            if (!arg.startsWith("-")) {
+                String script = scriptOutsideProject(arg);
+                return script == null ? Result.PASS : shell(script, depth + 1, bulk);
+            }
+        }
+        return command.heredoc == null ? Result.PASS : shell(command.heredoc, depth + 1, bulk);
+    }
+
+    private Result interpreter(boolean js, List<String> args, ShellParser.Command command, boolean bulk) {
+        String code = null;
+        String file = null;
+        boolean stdin = false;
+        for (int i = 0; i < args.size(); i++) {
+            String arg = args.get(i);
+            if (arg.equals("-")) {
+                stdin = true;
+                break;
+            }
+            if (!arg.startsWith("-")) {
+                file = arg;
+                break;
+            }
+            if (js ? arg.matches("-e|-p|-pe|--eval|--print") : arg.matches("-[A-Za-z]*c")) {
+                code = i + 1 < args.size() ? args.get(i + 1) : "";
+                break;
+            }
+            if (!js && arg.equals("-m") || arg.matches("--version|--help|-V|-h|-v")) return Result.PASS;
+            if (!js && (arg.equals("-W") || arg.equals("-X"))) i++;
+        }
+        if (code == null && file == null) {
+            if (command.heredoc != null) {
+                code = command.heredoc;
+            } else if (command.input != null) {
+                file = expand(command.input);
+            } else if (stdin || command.piped) {
+                return new Result(Verdict.ASK, "(the script is read from standard input)");
+            } else {
+                return Result.PASS;
+            }
+        }
+        if (file != null) {
+            Path path = resolve(file);
+            if (path == null || path.startsWith(root)) return Result.PASS;
+            code = scriptOutsideProject(file);
+            if (code == null) return new Result(Verdict.ASK, file);
+        }
+        return js ? javaScript(code, bulk) : python(code, bulk);
+    }
+
+    /** Returns the text of a script that is not part of the project, or {@code null}. */
+    private String scriptOutsideProject(String file) {
+        Path path = resolve(file);
+        if (path == null || path.startsWith(root)) return null;
+        String created = heredocFiles.get(path);
+        if (created != null) return created;
+        try {
+            return Files.isRegularFile(path) && Files.size(path) <= MAX_SCRIPT_BYTES
+                    ? Files.readString(path) : null;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    // --- script level ------------------------------------------------------
+
+    private Result python(String code, boolean bulk) {
+        bulk |= SCRIPT_BULK.matcher(code).find();
+        Matcher open = PY_OPEN_WRITE.matcher(code);
+        while (open.find()) {
+            if (isProjectExpression(open.group(1), code)) return edit(bulk);
+        }
+        Matcher pathWrite = PY_PATH_WRITE.matcher(code);
+        while (pathWrite.find()) {
+            if (pathWrite.group(1) == null || isProjectExpression(pathWrite.group(1), code)) return edit(bulk);
+        }
+        if (PY_OTHER_WRITE.matcher(code).find()) return edit(bulk);
+
+        // open(...).write() to a target outside the project is not a reason to ask
+        String rest = PY_OPEN_WRITE.matcher(code).find()
+                ? code.replaceAll("\\.write(lines)?\\s*\\(", "(") : code;
+        if (PY_RISK.matcher(rest).find()) return new Result(Verdict.ASK, code);
+        Matcher imports = PY_IMPORT.matcher(code);
+        while (imports.find()) {
+            String names = imports.group(1) != null ? imports.group(1) : imports.group(2);
+            for (String name : names.split(",")) {
+                String module = name.trim().split("\\s+")[0];
+                String top = module.split("\\.", 2)[0];
+                if (!PY_SAFE_MODULES.contains(module)
+                        && !(PY_SAFE_MODULES.contains(top) && !top.equals("urllib"))) {
+                    return new Result(Verdict.ASK, code);
+                }
+            }
+        }
+        return Result.PASS;
+    }
+
+    private Result javaScript(String code, boolean bulk) {
+        if (JS_WRITE.matcher(code).find()) return edit(bulk || SCRIPT_BULK.matcher(code).find());
+        if (JS_RISK.matcher(code).find()) return new Result(Verdict.ASK, code);
+        Matcher imports = JS_IMPORT.matcher(code);
+        while (imports.find()) {
+            if (!JS_SAFE_MODULES.contains(imports.group(1).replaceFirst("^node:", ""))) {
+                return new Result(Verdict.ASK, code);
+            }
+        }
+        return Result.PASS;
+    }
+
+    /** Whether a script expression may name a project file; only known values can rule it out. */
+    private boolean isProjectExpression(String expression, String code) {
+        String value = literalValue(expression, code, 0);
+        return value == null || isProjectFile(value);
+    }
+
+    /**
+     * Evaluates string literals, f-strings, variables assigned from them and
+     * their concatenation; returns {@code null} for anything else.
+     */
+    private static String literalValue(String expression, String code, int depth) {
+        if (depth > MAX_DEPTH) return null;
+        StringBuilder value = new StringBuilder();
+        for (String part : expression.split("\\+")) {
+            String term = part.trim();
+            Matcher literal = STRING_LITERAL.matcher(term);
+            if (literal.matches()) {
+                String text = literal.group(3);
+                if (literal.group(1).contains("f")) {
+                    Matcher field = F_STRING_FIELD.matcher(text);
+                    StringBuilder formatted = new StringBuilder();
+                    while (field.find()) {
+                        String inner = literalValue(field.group(1), code, depth + 1);
+                        if (inner == null) return null;
+                        field.appendReplacement(formatted, Matcher.quoteReplacement(inner));
+                    }
+                    field.appendTail(formatted);
+                    text = formatted.toString();
+                }
+                value.append(text);
+            } else if (term.matches("[A-Za-z_]\\w*")) {
+                Matcher assigned = Pattern.compile("(?m)(?:^|;)[ \\t]*" + term + "[ \\t]*=[ \\t]*([^=;\\n]+)")
+                        .matcher(code);
+                String inner = assigned.find() ? literalValue(assigned.group(1), code, depth + 1) : null;
+                if (inner == null) return null;
+                value.append(inner);
+            } else {
+                return null;
+            }
+        }
+        return value.toString();
+    }
+
+    // --- helpers -----------------------------------------------------------
+
+    private Result edit(boolean bulk) {
+        return bulk && !strict ? Result.PASS : Result.REJECT;
+    }
+
+    private String expand(String word) {
+        String text = word.equals("~") || word.startsWith("~/")
+                ? variables.get("HOME") + word.substring(1) : word;
+        return VARIABLE.matcher(text).replaceAll(match -> {
+            String name = match.group(1) != null ? match.group(1) : match.group(2);
+            String value = name.equals("PWD") ? dir.toString() : variables.get(name);
+            return Matcher.quoteReplacement(value != null ? value : match.group());
+        });
+    }
+
+    private Path resolve(String file) {
+        try {
+            return dir.resolve(file).normalize();
+        } catch (InvalidPathException e) {
+            return null;
+        }
+    }
+
+    /** Logs and build output are written by redirection all the time and are not reviewed. */
+    private boolean isEditedByRedirect(String file) {
+        if (!isProjectFile(file) || file.endsWith(".log")) return false;
+        for (Path part : root.relativize(resolve(file))) {
+            if (part.toString().equals("build") || part.toString().equals("target")) return false;
+        }
+        return true;
+    }
+
+    private boolean isProjectFile(String file) {
+        if (file.isEmpty() || file.startsWith("/dev/")) return false;
+        Path path = resolve(file);
+        return path != null && path.startsWith(root);
+    }
+}

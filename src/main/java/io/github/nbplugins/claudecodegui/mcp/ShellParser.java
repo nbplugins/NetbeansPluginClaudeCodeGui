@@ -1,0 +1,232 @@
+package io.github.nbplugins.claudecodegui.mcp;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Minimal splitter of a Bash command line into simple commands, aware of
+ * quoting, redirections, here-documents and command substitutions. It covers
+ * what {@link BashFileWriteDetector} needs and never fails on malformed input.
+ */
+final class ShellParser {
+
+    /** An output redirection of standard output to a file. */
+    record Redirect(String target) {}
+
+    /** One simple command. */
+    static final class Command {
+        final List<String> words = new ArrayList<>();
+        final List<Redirect> outputs = new ArrayList<>();
+        String heredoc;
+        /** Whether the shell expands variables in the here-document. */
+        boolean heredocExpands;
+        String input;
+        boolean piped;
+
+        private boolean isEmpty() {
+            return words.isEmpty() && outputs.isEmpty() && heredoc == null && input == null;
+        }
+    }
+
+    private record PendingHeredoc(Command command, String delimiter, boolean stripTabs, boolean quoted) {}
+
+    private enum Next { WORD, OUTPUT, INPUT, HEREDOC, HERESTRING, IGNORED }
+
+    /** Bodies of {@code $(...)} and backtick substitutions. */
+    final List<String> substitutions = new ArrayList<>();
+
+    private final String source;
+    private final List<Command> commands = new ArrayList<>();
+    private final List<PendingHeredoc> heredocs = new ArrayList<>();
+    private final StringBuilder word = new StringBuilder();
+    private boolean inWord;
+    private boolean wordQuoted;
+    private Command current = new Command();
+    private Next next = Next.WORD;
+    private boolean stripTabs;
+    private int pos;
+
+    ShellParser(String source) {
+        this.source = source;
+    }
+
+    List<Command> parse() {
+        int length = source.length();
+        while (pos < length) {
+            char c = source.charAt(pos);
+            if (c == '\\') {
+                if (pos + 1 < length && source.charAt(pos + 1) != '\n') {
+                    append(source.charAt(pos + 1));
+                    wordQuoted = true;
+                }
+                pos += 2;
+            } else if (c == '\'') {
+                int end = source.indexOf('\'', pos + 1);
+                if (end < 0) end = length;
+                word.append(source, pos + 1, end);
+                inWord = true;
+                wordQuoted = true;
+                pos = end + 1;
+            } else if (c == '"') {
+                doubleQuoted();
+            } else if (c == '$' && source.startsWith("$(", pos)) {
+                substitution();
+            } else if (c == '`') {
+                int end = source.indexOf('`', pos + 1);
+                if (end < 0) end = length;
+                substitutions.add(source.substring(pos + 1, end));
+                append('$');
+                pos = end + 1;
+            } else if (c == '#' && !inWord) {
+                int end = source.indexOf('\n', pos);
+                pos = end < 0 ? length : end;
+            } else if (c == ' ' || c == '\t' || c == '\r') {
+                endWord();
+                pos++;
+            } else if (c == '\n') {
+                endCommand(false);
+                pos++;
+                readHeredocs();
+            } else if (c == '>' || c == '<' || (c == '&' && source.startsWith("&>", pos))) {
+                redirection();
+            } else if (c == '(' && !inWord && source.startsWith("((", pos)) {
+                int end = source.indexOf("))", pos + 2);
+                pos = end < 0 ? length : end + 2;
+            } else if (c == ';' || c == '|' || c == '&' || c == '(' || c == ')') {
+                boolean pipe = c == '|' && !source.startsWith("||", pos);
+                endCommand(pipe);
+                pos += source.startsWith("||", pos) || source.startsWith("&&", pos) ? 2 : 1;
+            } else {
+                append(c);
+                pos++;
+            }
+        }
+        endCommand(false);
+        return commands;
+    }
+
+    private void append(char c) {
+        word.append(c);
+        inWord = true;
+    }
+
+    private void doubleQuoted() {
+        inWord = true;
+        wordQuoted = true;
+        pos++;
+        while (pos < source.length() && source.charAt(pos) != '"') {
+            char c = source.charAt(pos);
+            if (c == '\\' && pos + 1 < source.length() && "\"\\$`\n".indexOf(source.charAt(pos + 1)) >= 0) {
+                word.append(source.charAt(pos + 1));
+                pos += 2;
+            } else if (source.startsWith("$(", pos)) {
+                substitution();
+            } else {
+                word.append(c);
+                pos++;
+            }
+        }
+        pos++;
+    }
+
+    /** Consumes {@code $(...)}; the word keeps a bare {@code $} as an unknown value. */
+    private void substitution() {
+        int depth = 0;
+        int i = pos + 1;
+        char quote = 0;
+        for (; i < source.length(); i++) {
+            char c = source.charAt(i);
+            if (quote != 0) {
+                if (c == quote) quote = 0;
+            } else if (c == '\'' || c == '"') {
+                quote = c;
+            } else if (c == '(') {
+                depth++;
+            } else if (c == ')' && --depth == 0) {
+                break;
+            }
+        }
+        substitutions.add(source.substring(pos + 2, Math.min(i, source.length())));
+        append('$');
+        pos = i + 1;
+    }
+
+    private void redirection() {
+        // A number right before the operator is a file descriptor, not a word
+        boolean otherDescriptor = false;
+        if (inWord && word.toString().matches("\\d+")) {
+            otherDescriptor = !word.toString().equals("1");
+            word.setLength(0);
+            inWord = false;
+        }
+        endWord();
+        if (source.startsWith("<<<", pos)) {
+            next = Next.HERESTRING;
+            pos += 3;
+        } else if (source.startsWith("<<", pos)) {
+            stripTabs = source.startsWith("<<-", pos);
+            next = Next.HEREDOC;
+            pos += stripTabs ? 3 : 2;
+        } else if (source.charAt(pos) == '<') {
+            next = Next.INPUT;
+            pos++;
+        } else {
+            if (source.charAt(pos) == '&') pos++;
+            pos++;
+            if (pos < source.length() && (source.charAt(pos) == '>' || source.charAt(pos) == '|')) pos++;
+            if (pos < source.length() && source.charAt(pos) == '&') {
+                pos++;
+                next = Next.IGNORED;
+            } else {
+                next = otherDescriptor ? Next.IGNORED : Next.OUTPUT;
+            }
+        }
+    }
+
+    private void endWord() {
+        if (!inWord) return;
+        String text = word.toString();
+        word.setLength(0);
+        inWord = false;
+        boolean quoted = wordQuoted;
+        wordQuoted = false;
+        switch (next) {
+            case WORD -> current.words.add(text);
+            case OUTPUT -> current.outputs.add(new Redirect(text));
+            case INPUT -> current.input = text;
+            case HEREDOC -> heredocs.add(new PendingHeredoc(current, text, stripTabs, quoted));
+            case HERESTRING -> current.heredoc = text;
+            case IGNORED -> { }
+        }
+        next = Next.WORD;
+    }
+
+    private void endCommand(boolean pipe) {
+        endWord();
+        boolean heredocPending = heredocs.stream().anyMatch(h -> h.command() == current);
+        if (!current.isEmpty() || heredocPending) {
+            commands.add(current);
+            current = new Command();
+            current.piped = pipe;
+        }
+        next = Next.WORD;
+    }
+
+    private void readHeredocs() {
+        for (PendingHeredoc heredoc : heredocs) {
+            StringBuilder body = new StringBuilder();
+            while (pos < source.length()) {
+                int end = source.indexOf('\n', pos);
+                if (end < 0) end = source.length();
+                String line = source.substring(pos, end);
+                pos = end + 1;
+                if (heredoc.stripTabs()) line = line.replaceFirst("^\t+", "");
+                if (line.equals(heredoc.delimiter())) break;
+                body.append(line).append('\n');
+            }
+            heredoc.command().heredoc = body.toString();
+            heredoc.command().heredocExpands = !heredoc.quoted();
+        }
+        heredocs.clear();
+    }
+}

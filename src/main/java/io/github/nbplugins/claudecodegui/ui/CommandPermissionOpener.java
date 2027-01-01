@@ -1,0 +1,133 @@
+package io.github.nbplugins.claudecodegui.ui;
+
+import io.github.nbplugins.claudecodegui.model.EditMode;
+import io.github.nbplugins.claudecodegui.settings.ClaudeCodePreferences;
+import java.awt.BorderLayout;
+import java.awt.Dimension;
+import java.awt.Font;
+import java.io.File;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import javax.swing.BorderFactory;
+import javax.swing.JLabel;
+import javax.swing.JPanel;
+import javax.swing.JScrollPane;
+import javax.swing.JTextArea;
+import javax.swing.SwingUtilities;
+import javax.swing.UIManager;
+import org.openide.windows.TopComponent;
+import org.openide.windows.WindowManager;
+
+/**
+ * Asks the user about a Bash command running a script that the file edit guard
+ * cannot recognise. Shows the script and the whole command above the same
+ * {@link FileDiffPermissionPanel} that file changes use, placed the same way.
+ */
+public final class CommandPermissionOpener {
+
+    private static final String MESSAGE =
+            "The plugin cannot tell whether this script edits files. Allow the command?";
+
+    private CommandPermissionOpener() {}
+
+    /**
+     * Opens the permission request on the EDT. All callbacks are invoked on the EDT.
+     *
+     * @param script      text of the unrecognised script
+     * @param command     the whole Bash command
+     * @param tabName     display name of the tab
+     * @param projectRoot session root directory, used to find the session tab
+     * @param onAccept    called when the user allows the command
+     * @param onDecline   called with the (possibly empty) reason when the user declines
+     * @param onCancel    called when the user clicks Cancel
+     * @param onClose     called when the tab is closed without a decision
+     */
+    public static void open(String script, String command, String tabName, String projectRoot,
+                            Runnable onAccept, Consumer<String> onDecline,
+                            Runnable onCancel, Runnable onClose) {
+        SwingUtilities.invokeLater(() -> {
+            ClaudeSessionTab sessionTab = findSessionTab(projectRoot);
+            String path = projectRoot != null ? projectRoot : "";
+            AtomicBoolean decided = new AtomicBoolean(false);
+            Runnable[] close = { null };
+            Consumer<Runnable> decide = action -> {
+                decided.set(true);
+                action.run();
+                close[0].run();
+                FileDiffOpener.activateSessionForFile(path);
+            };
+
+            FileDiffPermissionPanel permPanel = new FileDiffPermissionPanel(
+                    () -> decide.accept(onAccept),
+                    reason -> decide.accept(() -> onDecline.accept(reason)),
+                    sessionTab == null ? null : () -> {
+                        sessionTab.setEditMode(EditMode.ACCEPT_EDITS);
+                        decide.accept(onAccept);
+                    },
+                    sessionTab == null ? null : () -> decide.accept(onCancel),
+                    sessionTab == null ? null : path);
+
+            JPanel content = content(script, command);
+
+            if (!ClaudeCodePreferences.isOpenDiffInSeparateTab() && sessionTab != null) {
+                close[0] = sessionTab::hideEmbeddedDiff;
+                boolean shown = sessionTab.showEmbeddedDiff(false, null, null, content, permPanel,
+                        () -> {
+                            if (!decided.get()) {
+                                onClose.run();
+                                FileDiffOpener.activateSessionForFile(path);
+                            }
+                        });
+                if (shown) return;
+            }
+
+            TopComponent tc = new FileDiffOpener.DiffTopComponent(
+                    new Runnable[] { () -> { } }, decided, onClose, path);
+            close[0] = tc::close;
+            tc.setDisplayName(tabName);
+            tc.setLayout(new BorderLayout());
+            tc.add(content, BorderLayout.CENTER);
+            tc.add(permPanel, BorderLayout.SOUTH);
+            io.github.nbplugins.claudecodegui.ui.common.UiUtils.dockAndOpen(
+                    tc, ClaudeCodePreferences.getFileDiffDockMode());
+            tc.requestActive();
+            SwingUtilities.invokeLater(permPanel::requestAcceptFocus);
+        });
+    }
+
+    /** Builds the message, script and command view. */
+    static JPanel content(String script, String command) {
+        String text = script.stripTrailing();
+        if (!text.equals(command.stripTrailing())) {
+            text += "\n\n----- Whole command -----\n\n" + command;
+        }
+        JTextArea area = new JTextArea(text);
+        area.setEditable(false);
+        area.setFont(new Font(Font.MONOSPACED, Font.PLAIN, area.getFont().getSize()));
+        area.setCaretPosition(0);
+
+        JLabel message = new JLabel(MESSAGE, UIManager.getIcon("OptionPane.warningIcon"), JLabel.LEADING);
+        message.setBorder(BorderFactory.createEmptyBorder(6, 8, 6, 8));
+
+        JScrollPane scroll = new JScrollPane(area);
+        scroll.setPreferredSize(new Dimension(600, 300));
+
+        JPanel panel = new JPanel(new BorderLayout());
+        panel.add(message, BorderLayout.NORTH);
+        panel.add(scroll, BorderLayout.CENTER);
+        return panel;
+    }
+
+    private static ClaudeSessionTab findSessionTab(String projectRoot) {
+        if (projectRoot == null) return null;
+        for (TopComponent tc : WindowManager.getDefault().getRegistry().getOpened()) {
+            if (tc instanceof ClaudeSessionTab tab) {
+                File dir = tab.getWorkingDirectory();
+                if (dir != null && FileDiffOpener.isFileUnderDirectory(projectRoot, dir.getAbsolutePath())) {
+                    return tab;
+                }
+            }
+        }
+        return null;
+    }
+}

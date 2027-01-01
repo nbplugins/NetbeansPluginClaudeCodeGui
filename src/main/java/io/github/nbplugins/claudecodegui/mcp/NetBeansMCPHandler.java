@@ -51,6 +51,8 @@ import javax.swing.SwingUtilities;
 import org.openide.windows.WindowManager;
 import io.github.nbplugins.claudecodegui.ui.ClaudeSessionTab;
 import io.github.nbplugins.claudecodegui.settings.ClaudeCodePreferences;
+import io.github.nbplugins.claudecodegui.settings.FileEditGuardMode;
+import io.github.nbplugins.claudecodegui.ui.CommandPermissionOpener;
 import io.github.nbplugins.claudecodegui.ui.FileDiffOpener;
 import io.github.nbplugins.claudecodegui.ui.MarkdownPreviewTab;
 import io.github.nbplugins.claudecodegui.mcp.tools.DiffTabTracker;
@@ -521,6 +523,10 @@ public class NetBeansMCPHandler {
 
             LOGGER.fine("handlePreToolUse: tool=" + toolName);
 
+            if ("Bash".equals(toolName)) {
+                return handleBashPreToolUse(hook, toolInput);
+            }
+
             if (!isFileEditTool(toolName)) {
                 LOGGER.fine("Auto-allowing non-file-edit tool: " + toolName);
                 return CompletableFuture.completedFuture(hookAllowJson());
@@ -570,6 +576,55 @@ public class NetBeansMCPHandler {
         } catch (Exception e) {
             LOGGER.log(Level.SEVERE, "handlePreToolUse error", e);
             return CompletableFuture.completedFuture(hookAskJson());
+        }
+    }
+
+    /** Sent to Claude when a shell command that edits files is rejected. */
+    private static final String REJECT_REASON = "Use the Edit or Write tool";
+
+    /**
+     * Applies the file edit guard to a Bash command.
+     *
+     * <p>Anything the guard has no opinion on is answered with {@code {}}, never
+     * with "allow", so that Claude Code's permission rules still apply.
+     */
+    private CompletableFuture<String> handleBashPreToolUse(JsonNode hook, JsonNode toolInput) {
+        CompletableFuture<String> noDecision = CompletableFuture.completedFuture("{}");
+        FileEditGuardMode guard = ClaudeCodePreferences.getFileEditGuardMode();
+        String cwd = hook.has("cwd") ? hook.get("cwd").asText() : null;
+        EditMode editMode = hook.has("permission_mode")
+                ? EditMode.fromKey(hook.get("permission_mode").asText()).orElse(getEditModeForCwd(cwd))
+                : getEditModeForCwd(cwd);
+        if (!guard.guards() || editMode.ordinal() >= EditMode.ACCEPT_EDITS.ordinal()) {
+            return noDecision;
+        }
+
+        String command = toolInput.path("command").asText("");
+        String sessionRoot = getSessionRootForCwd(cwd);
+        BashFileWriteDetector.Result result = BashFileWriteDetector.classify(
+                command, cwd, sessionRoot, guard == FileEditGuardMode.STRICT);
+        LOGGER.fine("Bash guard: " + result.verdict() + " for " + command);
+
+        switch (result.verdict()) {
+            case REJECT -> {
+                return CompletableFuture.completedFuture(hookDenyJson(REJECT_REASON));
+            }
+            case ASK -> {
+                String tabName = resolveUniqueHookTabName("Command");
+                CompletableFuture<String> future = DiffTabTracker.registerHookFuture(tabName);
+                CommandPermissionOpener.open(result.script(), command, tabName, sessionRoot,
+                        () -> DiffTabTracker.resolveHook(tabName, hookAllowJson()),
+                        reason -> DiffTabTracker.resolveHook(tabName, hookDenyJson(reason)),
+                        () -> {
+                            DiffTabTracker.resolveHook(tabName, hookDenyJson(""));
+                            FileDiffOpener.cancelCurrentPromptForFile(sessionRoot);
+                        },
+                        () -> DiffTabTracker.resolveHook(tabName, hookAskJson()));
+                return future;
+            }
+            default -> {
+                return noDecision;
+            }
         }
     }
 

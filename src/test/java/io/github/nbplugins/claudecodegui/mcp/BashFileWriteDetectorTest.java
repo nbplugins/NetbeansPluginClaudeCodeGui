@@ -1,0 +1,150 @@
+package io.github.nbplugins.claudecodegui.mcp;
+
+import io.github.nbplugins.claudecodegui.mcp.BashFileWriteDetector.Result;
+import io.github.nbplugins.claudecodegui.mcp.BashFileWriteDetector.Verdict;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/** Unit tests for {@link BashFileWriteDetector}. */
+class BashFileWriteDetectorTest {
+
+    @TempDir
+    Path tmp;
+
+    private Path project;
+    private Path outside;
+
+    @BeforeEach
+    void setUp() throws IOException {
+        project = Files.createDirectory(tmp.resolve("project"));
+        outside = Files.createDirectory(tmp.resolve("outside"));
+    }
+
+    private Result classify(String command, boolean strict) {
+        String cmd = command.replace("$OUT", outside.toString()).replace("$PRJ", project.toString());
+        return BashFileWriteDetector.classify(cmd, project.toString(), project.toString(), strict);
+    }
+
+    private Verdict verdict(String command) {
+        return classify(command, false).verdict();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "sed -i 's/a/b/' file.txt",
+        "sed -ri.bak -e 's/a/b/' src/A.java",
+        "sed --in-place 's/a/b/' a.txt b.txt",
+        "perl -pi -e 's/a/b/' file.txt",
+        "cat > notes.md <<'EOF'\nhello\nEOF",
+        "echo hi >> $PRJ/log.txt",
+        "printf 'x' | tee file.txt",
+        "grep a b.txt &> out.txt",
+        "cd src && sed -i 's/a/b/' A.java",
+        "sudo sed -i 's/a/b/' file.txt",
+        "ls; F=file.txt; sed -i s/a/b/ \"$F\"",
+        "bash -c \"sed -i 's/a/b/' file.txt\"",
+        "echo $(sed -i s/a/b/ file.txt)",
+        "python3 - <<'EOF'\nS='src'\nopen(S+'/x.java','w').write('1')\nEOF",
+        "python3 - <<'EOF'\nopen(name + '.java','w').write('1')\nEOF",
+        "python3 - <<'E'\np='tune-fedora.md'\ns=open(p,encoding='utf-8').read()\nopen(p,'w',encoding='utf-8').write(s)\nE",
+        "python3 -c \"from pathlib import Path; Path('a.txt').write_text('x')\"",
+        "python3 - <<E\nwith open('a.txt', mode='a') as f:\n    f.write('x')\nE",
+        "node -e \"require('fs').writeFileSync('a.txt', 'x')\"",
+        "python3 $OUT/new.py <<E\nE\ncat > $OUT/s.py <<'E'\nopen('a.txt','w')\nE\npython3 $OUT/s.py; sed -i s/a/b/ x",
+        "cat > $OUT/w.py <<'E'\nopen('a.txt','w')\nE\npython3 $OUT/w.py",
+    })
+    void rejectsSingleFileEdits(String command) {
+        assertEquals(Verdict.REJECT, verdict(command), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "ls -la",
+        "grep 'a>b' file.txt",
+        "grep \"sed -i\" README.md",
+        "git commit -m 'Fixed > handling'",
+        "mvn test 2>&1 | tail -5",
+        "mvn test > /dev/null 2>&1",
+        "ls 2> errors.txt",
+        "cat file > $OUT/copy.txt",
+        "sed -i s/a/b/ $OUT/file.txt",
+        "cd $OUT && echo x > y.txt",
+        "S=$OUT; echo x > $S/y.txt",
+        "sed -n '1,10p' file.txt",
+        "[[ $a > b ]] && echo yes",
+        "(( i > 2 )) && echo yes",
+        "ssh root@host 'sed -i s/a/b/ /etc/x'",
+        "ssh host bash <<'E'\necho a > /etc/x\nE",
+        "python3 -m pytest -q",
+        "python3 --version",
+        "python3 build.py",
+        "python3 -c 'import json,sys; print(json.load(open(\"a.json\")))'",
+        "python3 - <<E\nimport re, sys\nsys.stdout.write(open('a.txt').read())\nE",
+        "python3 - <<E\nopen('/tmp/out.json', 'w').write('{}')\nE",
+        "curl -s u | python3 -m json.tool",
+        "echo 'unterminated",
+        "cd build && cmake .. > cmake.log 2>&1",
+        "make > build/make.log; echo $? > build.status.log",
+        "mvn package | tee target/build.txt",
+        "S=$OUT; python3 - <<EOF\nopen('$S/x.txt','w').write('1')\nEOF",
+        "python3 - <<'EOF'\nS='$OUT'\nopen(S+'/x.txt','w').write('1')\nEOF",
+        "python3 - <<'EOF'\nS='$OUT'\nopen(f'{S}/x.txt','w').write('1')\nEOF",
+        "# sed -i s/a/b/ file.txt\nls",
+    })
+    void passesHarmlessCommands(String command) {
+        assertEquals(Verdict.PASS, verdict(command), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "python3 -c \"import subprocess; subprocess.run(['make'])\"",
+        "python3 -c \"import os; os.system('ls')\"",
+        "python3 - <<E\nimport shutil\nshutil.move('a','b')\nE",
+        "python3 -c \"import os; os.rename('a','b')\"",
+        "python3 -c \"import yaml; yaml.safe_load(open('a.yml'))\"",
+        "python3 $OUT/missing.py",
+        "cat code.py | python3",
+        "node -e \"require('child_process').execSync('ls')\"",
+    })
+    void asksAboutUnrecognisedScripts(String command) {
+        assertEquals(Verdict.ASK, verdict(command), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "sed -i s/a/b/ src/*.java",
+        "sed -i s/a/b/ src/**/*.java",
+        "find . -name '*.java' -exec sed -i s/a/b/ {} +",
+        "grep -rl a . | xargs sed -i s/a/b/",
+        "for f in a b; do sed -i s/a/b/ \"$f\"; done",
+        "python3 - <<E\nfrom pathlib import Path\nfor p in Path('.').rglob('*.java'):\n    p.write_text(p.read_text())\nE",
+    })
+    void bulkEditsPassUnlessStrict(String command) {
+        assertEquals(Verdict.PASS, classify(command, false).verdict(), command);
+        assertEquals(Verdict.REJECT, classify(command, true).verdict(), command);
+    }
+
+    @Test
+    void readsScriptOutsideProject() throws IOException {
+        Files.writeString(outside.resolve("w.py"), "open('a.txt', 'w').write('x')\n");
+        Files.writeString(outside.resolve("r.py"), "print(open('a.txt').read())\n");
+        Files.writeString(outside.resolve("w.sh"), "sed -i s/a/b/ a.txt\n");
+        assertEquals(Verdict.REJECT, verdict("python3 $OUT/w.py"));
+        assertEquals(Verdict.PASS, verdict("python3 $OUT/r.py"));
+        assertEquals(Verdict.REJECT, verdict("bash $OUT/w.sh"));
+    }
+
+    @Test
+    void askCarriesTheScriptText() {
+        Result result = classify("python3 - <<'E'\nimport subprocess\nsubprocess.run('x')\nE", false);
+        assertEquals("import subprocess\nsubprocess.run('x')\n", result.script());
+    }
+}
