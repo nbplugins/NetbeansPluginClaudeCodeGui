@@ -1582,11 +1582,12 @@ public class ClaudeSessionTab extends TopComponent
      * @param permPanel       the permission panel
      * @param onTabClose      called if the session tab is closed before a decision
      * @return {@code true} if the diff was shown; {@code false} if the session is not active
+     *         or another request still waits in the panel, which must not be replaced
      */
     public boolean showEmbeddedDiff(boolean outsideProject, String outsideWarning,
             javax.swing.JToolBar toolbar, java.awt.Component diffComponent,
             FileDiffPermissionPanel permPanel, Runnable onTabClose) {
-        if (southCard == null) return false;
+        if (southCard == null || currentDiffCard != null) return false;
 
         if (toolbar != null) {
             toolbar.setFloatable(false);
@@ -1595,10 +1596,6 @@ public class ClaudeSessionTab extends TopComponent
             permPanel.showWarning(outsideWarning);
         }
 
-        if (currentDiffCard != null) {
-            southCard.remove(currentDiffCard);
-            currentDiffCard = null;
-        }
         JPanel diffCard = new JPanel(new BorderLayout());
         if (toolbar != null) {
             diffCard.add(toolbar, BorderLayout.NORTH);

@@ -535,4 +535,14 @@ class BashFileWriteDetectorTest {
     void passesProjectScriptsWithArguments(String command) {
         assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
     }
+
+    @Test
+    void handlesStdinNodeOptionsRegexAfterReturnAndComplexFStrings() {
+        assertEquals(Verdict.REJECT, verdict("node --input-type module <<'E'\n"
+                + "import fs from 'node:fs'; fs.writeFileSync('file.txt','x')\nE"));
+        assertEquals(Verdict.REJECT, verdict("node - <<'E'\nfunction keep(s) { return /['\"]/.test(s); }\n"
+                + "require('fs').writeFileSync('file.txt', 'x')\nE"));
+        assertEquals(Verdict.ASK, verdict("python3 - <<'E'\nimport tempfile\n"
+                + "open(f'{tempfile.gettempdir()}/report.txt','w').write('x')\nE"));
+    }
 }

@@ -117,7 +117,7 @@ class ClaudeSessionTabDiffTest {
     }
 
     @Test
-    void showEmbeddedDiff_secondCall_replacesOldCard() {
+    void showEmbeddedDiff_secondCall_keepsPendingRequest() {
         ClaudeSessionTab tab = tabWithSouthCard();
 
         tab.showEmbeddedDiff(false, null, null,
@@ -126,20 +126,14 @@ class ClaudeSessionTabDiffTest {
                 null);
         JPanel firstCard = tab.currentDiffCard;
 
-        tab.showEmbeddedDiff(false, null, null,
+        boolean shown = tab.showEmbeddedDiff(false, null, null,
                 new JLabel("diff2"),
                 new FileDiffPermissionPanel(() -> {}, r -> {}, () -> {}, () -> {}, null),
                 null);
-        JPanel secondCard = tab.currentDiffCard;
 
-        assertNotSame(firstCard, secondCard, "currentDiffCard must be replaced on second call");
-        // Only the new card should remain in southCard — no stale accumulation
-        assertEquals(1, countComponents(tab.southCard),
-                "southCard must contain exactly one diff card after second showEmbeddedDiff");
-        assertFalse(isChildOf(tab.southCard, firstCard),
-                "Old diff card must be removed from southCard");
-        assertTrue(isChildOf(tab.southCard, secondCard),
-                "New diff card must be present in southCard");
+        assertFalse(shown, "a waiting request must not be replaced");
+        assertSame(firstCard, tab.currentDiffCard);
+        assertEquals(1, countComponents(tab.southCard));
     }
 
     @Test

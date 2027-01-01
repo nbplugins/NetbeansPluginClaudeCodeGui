@@ -73,6 +73,9 @@ public final class BashFileWriteDetector {
     private static final Pattern PY_FUNCTION = Pattern.compile(
             "(?m)^([ \\t]*)(?:async[ \\t]+)?def\\b.*(?:\\n(?:\\1[ \\t]+.*|[ \\t]*$))*");
     private static final Pattern JS_FUNCTION = Pattern.compile("\\bfunction\\b[^{]*\\{");
+    /** A keyword after which JavaScript reads {@code /} as a regular expression. */
+    private static final Pattern AFTER_KEYWORD =
+            Pattern.compile("(?<![\\w.])(return|typeof|case|throw|yield|await|in|of)\\s*$");
     private static final Pattern ASSIGNMENT = Pattern.compile("([A-Za-z_]\\w*)=(.*)", Pattern.DOTALL);
     private static final Pattern VARIABLE = Pattern.compile("\\$(?:\\{([A-Za-z_]\\w*)}|([A-Za-z_]\\w*))");
     private static final Pattern GLOB = Pattern.compile("[*?]|\\[.+]");
@@ -501,7 +504,9 @@ public final class BashFileWriteDetector {
             if (!arg.startsWith("-")) {
                 // The value of an option, as in "--env-file ./.env -e code", is not the script
                 if (js && !arg.matches(".*\\.[cm]?[jt]s")
-                        && args.subList(i + 1, args.size()).stream().anyMatch(a -> a.matches("-e|-p|-pe|--eval(=.*)?|--print(=.*)?"))) {
+                        && (i > 0 && args.get(i - 1).startsWith("--") && !args.get(i - 1).contains("=")
+                        || args.subList(i + 1, args.size()).stream()
+                                .anyMatch(a -> a.matches("-e|-p|-pe|--eval(=.*)?|--print(=.*)?")))) {
                     continue;
                 }
                 file = arg;
@@ -737,7 +742,8 @@ public final class BashFileWriteDetector {
                 end = end < 0 ? length : end + 2;
                 Arrays.fill(bare, i, end, ' ');
             } else if (c == '\'' || c == '"' || (js && c == '`')
-                    || (js && c == '/' && "(,=:[!&|?{};>+-*%<~^".indexOf(previous) >= 0)) {
+                    || (js && c == '/' && ("(,=:[!&|?{};>+-*%<~^".indexOf(previous) >= 0
+                    || AFTER_KEYWORD.matcher(code.substring(Math.max(0, i - 12), i)).find()))) {
                 String quote = !js && code.startsWith(String.valueOf(c).repeat(3), i)
                         ? String.valueOf(c).repeat(3) : String.valueOf(c);
                 boolean interpolated = c == '`'
@@ -820,6 +826,8 @@ public final class BashFileWriteDetector {
             } else if (literal.matches()) {
                 String text = literal.group(3);
                 if (literal.group(1).contains("f")) {
+                    // A field other than a plain name cannot be evaluated
+                    if (F_STRING_FIELD.matcher(text).replaceAll("").contains("{")) return null;
                     Matcher field = F_STRING_FIELD.matcher(text);
                     StringBuilder formatted = new StringBuilder();
                     while (field.find()) {
