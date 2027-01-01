@@ -63,12 +63,16 @@ public final class BashFileWriteDetector {
     private static final Pattern PYTHON = Pattern.compile("python(\\d(\\.\\d+)?)?");
     private static final Set<String> WRAPPERS = Set.of(
             "sudo", "env", "nohup", "nice", "time", "timeout", "command", "exec", "stdbuf", "setsid");
-    private static final Set<String> KEYWORDS = Set.of("do", "then", "else", "elif", "if", "!", "{", "}", "time");
+    private static final Set<String> KEYWORDS = Set.of("do", "then", "else", "elif", "if", "!", "{", "}");
     /** Words that make the flow of a command line something the detector does not follow. */
     private static final Set<String> CONTROL = Set.of(
             "if", "case", "for", "while", "until", "function", "{", "eval", "source", ".");
     /** Commands after which {@code && cd} is taken to happen. */
     private static final Set<String> SETUP_COMMANDS = Set.of("cd", "mkdir", "rm", "export", "set");
+    /** A Python function with its indented or same-line body. */
+    private static final Pattern PY_FUNCTION = Pattern.compile(
+            "(?m)^([ \\t]*)(?:async[ \\t]+)?def\\b.*(?:\\n(?:\\1[ \\t]+.*|[ \\t]*$))*");
+    private static final Pattern JS_FUNCTION = Pattern.compile("\\bfunction\\b[^{]*\\{");
     private static final Pattern ASSIGNMENT = Pattern.compile("([A-Za-z_]\\w*)=(.*)", Pattern.DOTALL);
     private static final Pattern VARIABLE = Pattern.compile("\\$(?:\\{([A-Za-z_]\\w*)}|([A-Za-z_]\\w*))");
     private static final Pattern GLOB = Pattern.compile("[*?]|\\[.+]");
@@ -228,10 +232,6 @@ public final class BashFileWriteDetector {
 
     private Result simple(ShellParser.Command command, boolean certain, boolean assigns, int depth,
                           boolean bulk) {
-        // Inside [[ ]] the characters < and > compare strings
-        String test = command.words.stream().filter(word -> !KEYWORDS.contains(word)).findFirst().orElse("");
-        if (test.equals("[[")) return Result.PASS;
-
         List<String> words = new ArrayList<>();
         for (String word : command.words) words.add(expand(word));
         if (command.heredoc != null && command.heredocExpands) command.heredoc = expand(command.heredoc);
@@ -429,10 +429,12 @@ public final class BashFileWriteDetector {
             if (!arg.startsWith("-") && !arg.startsWith("+") && !arg.endsWith("pipefail")) break;
         }
         Result result = command.heredoc == null ? Result.PASS : nested(command.heredoc, dirKnown, depth, bulk);
+        boolean commandString = args.stream().anyMatch(arg -> arg.matches("-[A-Za-z]*c[A-Za-z]*"));
         for (String arg : args) {
             if (arg.startsWith("-")) continue;
             String script = scriptOutsideProject(arg);
-            if (script == null && arg.contains(" ")) script = arg;
+            // With -c an operand is shell source, whatever it looks like
+            if (script == null && (commandString || arg.contains(" "))) script = arg;
             if (script != null) result = result.worst(nested(script, dirKnown, depth, bulk));
         }
         return result;
@@ -506,7 +508,29 @@ public final class BashFileWriteDetector {
             code = scriptOutsideProject(file);
             if (code == null) return new Result(Verdict.ASK, file);
         }
-        return js ? javaScript(code, bulk) : python(code, bulk);
+        Result result = js ? javaScript(code, bulk) : python(code, bulk);
+        if (result.verdict() != Verdict.REJECT) return result;
+        // A function body runs only if the function is called, which is not followed
+        String outside = withoutFunctions(code, js);
+        Result direct = js ? javaScript(outside, bulk) : python(outside, bulk);
+        return direct.verdict() == Verdict.REJECT ? result : ask(result, code);
+    }
+
+    /** Returns the script without the bodies of the functions it defines. */
+    private static String withoutFunctions(String code, boolean js) {
+        if (!js) return PY_FUNCTION.matcher(code).replaceAll("");
+        String bare = maskText(code, true);
+        char[] kept = code.toCharArray();
+        Matcher function = JS_FUNCTION.matcher(bare);
+        while (function.find()) {
+            int depth = 1;
+            for (int i = function.end(); i < bare.length() && depth > 0; i++) {
+                if (bare.charAt(i) == '{') depth++;
+                if (bare.charAt(i) == '}') depth--;
+                if (depth > 0) kept[i] = ' ';
+            }
+        }
+        return new String(kept);
     }
 
     /** Returns the text of a script that is not part of the project, or {@code null}. */

@@ -433,4 +433,37 @@ class BashFileWriteDetectorTest {
     void stopsEditsThroughRebindingAndFunctions(String command) {
         assertNotEquals(Verdict.PASS, classify(command, true).verdict(), command);
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "time -p sed -i 's/a/b/' file.txt",
+        "[[ -f README.md ]] > result.txt",
+        "[[ -f a && -f b ]]>result.txt",
+        "bash -c 'echo>file.txt'",
+        "python3 -c \"def save(): open('file.txt','w')\"",
+        "node -e \"function f() { require('fs').writeFileSync('file.txt','x') }\"",
+    })
+    void stopsTimedTestedAndDeferredWrites(String command) {
+        assertNotEquals(Verdict.PASS, classify(command, true).verdict(), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "[[ $x && $a > b ]] && echo yes",
+        "while [[ a < b ]]; do break; done",
+        "time ls",
+        "bash -c ls",
+    })
+    void passesComparisonsAndPlainCommands(String command) {
+        assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "python3 - <<'E'\ndef fix(s):\n    return s\n\nopen('file.txt','w').write(fix('x'))\nE",
+        "node -e \"function f(s) { return s } require('fs').writeFileSync('file.txt', f('x'))\"",
+    })
+    void rejectsTopLevelWritesBesideFunctions(String command) {
+        assertEquals(Verdict.REJECT, verdict(command), command);
+    }
 }

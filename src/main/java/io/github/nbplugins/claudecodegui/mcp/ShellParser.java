@@ -55,6 +55,10 @@ final class ShellParser {
     private int openSubshells;
     /** Whether there is a {@code ( ... )} subshell or a background command. */
     boolean structured;
+    /** Inside {@code [[ ]]}, where {@code <} and {@code >} compare strings. */
+    private boolean inTest;
+    private static final Set<String> BEFORE_TEST =
+            Set.of("if", "elif", "while", "until", "then", "else", "do", "!", "{", "time");
     private Command current = new Command();
     private Next next = Next.WORD;
     private boolean stripTabs;
@@ -98,7 +102,15 @@ final class ShellParser {
                 pos++;
                 readHeredocs();
             } else if (c == '>' || c == '<' || (c == '&' && source.startsWith("&>", pos))) {
-                redirection();
+                // A descriptor number such as 2 in "2>" stays part of the redirection
+                if (inWord && word.toString().equals("]]")) endWord();
+                if (inTest && c != '&') {
+                    endWord();
+                    append(c);
+                    pos++;
+                } else {
+                    redirection();
+                }
             } else if (c == '(' && !inWord && source.startsWith("((", pos)) {
                 int end = source.indexOf("))", pos + 2);
                 pos = end < 0 ? length : end + 2;
@@ -246,7 +258,11 @@ final class ShellParser {
         if (wordExpandable) current.expandable.add(text);
         wordExpandable = false;
         switch (next) {
-            case WORD -> current.words.add(text);
+            case WORD -> {
+                if (text.equals("[[") && !quoted && BEFORE_TEST.containsAll(current.words)) inTest = true;
+                if (text.equals("]]")) inTest = false;
+                current.words.add(text);
+            }
             case OUTPUT -> current.outputs.add(new Redirect(text));
             case INPUT -> current.input = text;
             case HEREDOC -> heredocs.add(new PendingHeredoc(current, text, stripTabs, quoted));
