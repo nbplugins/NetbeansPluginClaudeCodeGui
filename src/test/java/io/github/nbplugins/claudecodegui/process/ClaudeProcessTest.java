@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import com.pty4j.PtyProcess;
 import io.github.nbplugins.claudecodegui.settings.ClaudeProfile;
 import java.io.File;
+import java.io.IOException;
 import java.util.List;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -99,7 +100,7 @@ class ClaudeProcessTest {
     // -------------------------------------------------------------------------
 
     @Test
-    void testMergeEmptyFileAddsOurEntries() {
+    void testMergeEmptyFileAddsOurEntries() throws IOException {
         String result = ClaudeProcess.mergeSettingsJson("{}", 8990, null);
         assertFalse(result.contains("\"netbeans\""), "mcpServers.netbeans should NOT appear in settings.local.json");
         assertFalse(result.contains("/sse"), "SSE URL should NOT appear in settings.local.json");
@@ -109,7 +110,7 @@ class ClaudeProcessTest {
     }
 
     @Test
-    void testMergePreservesOtherMcpServers() {
+    void testMergePreservesOtherMcpServers() throws IOException {
         // mcpServers in settings.local.json should be left untouched (not added to by plugin)
         String existing = "{\"mcpServers\":{\"other-server\":{\"type\":\"stdio\",\"command\":\"foo\"}}}";
         String result = ClaudeProcess.mergeSettingsJson(existing, 9000, null);
@@ -118,7 +119,7 @@ class ClaudeProcessTest {
     }
 
     @Test
-    void testMergeUpdatesPortWhenAlreadyPresent() {
+    void testMergeUpdatesPortWhenAlreadyPresent() throws IOException {
         String existing = ClaudeProcess.mergeSettingsJson("{}", 8888, null);
         String result = ClaudeProcess.mergeSettingsJson(existing, 9999, null);
         assertTrue(result.contains("127.0.0.1:9999/hook"), "hook URL should use new port");
@@ -127,7 +128,7 @@ class ClaudeProcessTest {
     }
 
     @Test
-    void testMergeWithClaudeApiProfileInjectsApiKeyHelper() {
+    void testMergeWithClaudeApiProfileInjectsApiKeyHelper() throws IOException {
         ClaudeProfile p = ClaudeProfile.createNamed("API");
         p.setApiKey("sk-ant-abc123");
         String result = ClaudeProcess.mergeSettingsJson("{}", 9000, p);
@@ -136,13 +137,13 @@ class ClaudeProcessTest {
     }
 
     @Test
-    void testMergeWithNullProfileNoApiKeyHelper() {
+    void testMergeWithNullProfileNoApiKeyHelper() throws IOException {
         String result = ClaudeProcess.mergeSettingsJson("{}", 9000, null);
         assertFalse(result.contains("apiKeyHelper"), "should not inject apiKeyHelper when no profile");
     }
 
     @Test
-    void testMergeWithOtherApiProfileNoApiKeyHelper() {
+    void testMergeWithOtherApiProfileNoApiKeyHelper() throws IOException {
         ClaudeProfile p = ClaudeProfile.createNamed("Other");
         p.setApiKey("sk-ant-abc123");
         p.setBaseUrl("https://proxy.example.com");
@@ -152,7 +153,7 @@ class ClaudeProcessTest {
     }
 
     @Test
-    void testCleanupRemovesApiKeyHelper() {
+    void testCleanupRemovesApiKeyHelper() throws IOException {
         ClaudeProfile p = ClaudeProfile.createNamed("API");
         p.setApiKey("sk-ant-abc123");
         String merged = ClaudeProcess.mergeSettingsJson("{}", 9000, p);
@@ -162,7 +163,7 @@ class ClaudeProcessTest {
     }
 
     @Test
-    void testCleanupRemovesApiKeyHelperButKeepsUserContent() {
+    void testCleanupRemovesApiKeyHelperButKeepsUserContent() throws IOException {
         ClaudeProfile p = ClaudeProfile.createNamed("API");
         p.setApiKey("sk-ant-secret");
         String existing = "{\"myCustomKey\":\"someValue\"}";
@@ -283,7 +284,7 @@ class ClaudeProcessTest {
     }
 
     @Test
-    void testMergePreservesOtherPreToolUseHooks() {
+    void testMergePreservesOtherPreToolUseHooks() throws IOException {
         String existing = "{"
                 + "\"hooks\":{\"PreToolUse\":["
                 + "{\"matcher\":\"Read\",\"hooks\":[{\"type\":\"http\",\"url\":\"http://other/hook\"}]}"
@@ -296,7 +297,7 @@ class ClaudeProcessTest {
     }
 
     @Test
-    void testMergeReplacesOurHookWithUpdatedPort() {
+    void testMergeReplacesOurHookWithUpdatedPort() throws IOException {
         String existing = ClaudeProcess.mergeSettingsJson("{}", 8888, null);
         String result = ClaudeProcess.mergeSettingsJson(existing, 9999, null);
         assertEquals(1, countOccurrences(result, "Edit|Write|MultiEdit"),
@@ -305,7 +306,7 @@ class ClaudeProcessTest {
     }
 
     @Test
-    void testMergeRemovesStaleNetbeansEntry() {
+    void testMergeRemovesStaleNetbeansEntry() throws IOException {
         // Simulate a file left by old plugin (< 0.19.22) that has mcpServers.netbeans
         String stale = "{\"mcpServers\":{\"netbeans\":{\"type\":\"sse\",\"url\":\"http://127.0.0.1:8888/sse\"}}}";
         String result = ClaudeProcess.mergeSettingsJson(stale, 9000, null);
@@ -314,7 +315,7 @@ class ClaudeProcessTest {
     }
 
     @Test
-    void testMergeRemovesStaleNetbeansButKeepsOtherMcpServers() {
+    void testMergeRemovesStaleNetbeansButKeepsOtherMcpServers() throws IOException {
         String stale = "{\"mcpServers\":{"
                 + "\"netbeans\":{\"type\":\"sse\",\"url\":\"http://127.0.0.1:8888/sse\"},"
                 + "\"other\":{\"type\":\"stdio\",\"command\":\"foo\"}}}";
@@ -328,7 +329,7 @@ class ClaudeProcessTest {
     // -------------------------------------------------------------------------
 
     @Test
-    void testCleanupRemovesStaleNetbeansEntry() {
+    void testCleanupRemovesStaleNetbeansEntry() throws IOException {
         // File has stale mcpServers.netbeans from old plugin + our hooks
         String stale = "{\"mcpServers\":{\"netbeans\":{\"type\":\"sse\",\"url\":\"http://127.0.0.1:8888/sse\"}},"
                 + "\"hooks\":{\"Stop\":[{\"matcher\":\".*\",\"hooks\":[]}]}}";
@@ -337,7 +338,7 @@ class ClaudeProcessTest {
     }
 
     @Test
-    void testCleanupRemovesStaleNetbeansButKeepsUserMcpServers() {
+    void testCleanupRemovesStaleNetbeansButKeepsUserMcpServers() throws IOException {
         String stale = "{\"mcpServers\":{"
                 + "\"netbeans\":{\"type\":\"sse\",\"url\":\"http://127.0.0.1:8888/sse\"},"
                 + "\"user-server\":{\"type\":\"stdio\",\"command\":\"bar\"}}}";
@@ -348,14 +349,14 @@ class ClaudeProcessTest {
     }
 
     @Test
-    void testCleanupReturnsNullWhenOnlyOurEntries() {
+    void testCleanupReturnsNullWhenOnlyOurEntries() throws IOException {
         String merged = ClaudeProcess.mergeSettingsJson("{}", 9000, null);
         String cleaned = ClaudeProcess.cleanedSettingsJson(merged);
         assertNull(cleaned, "file containing only plugin entries should yield null (→ delete)");
     }
 
     @Test
-    void testCleanupRemovesOurEntriesButKeepsOthers() {
+    void testCleanupRemovesOurEntriesButKeepsOthers() throws IOException {
         String existing = "{"
                 + "\"mcpServers\":{\"other-server\":{\"type\":\"stdio\",\"command\":\"foo\"}},"
                 + "\"hooks\":{\"PreToolUse\":["
@@ -372,7 +373,7 @@ class ClaudeProcessTest {
     }
 
     @Test
-    void testCleanupPreservesNonPreToolUseHooks() {
+    void testCleanupPreservesNonPreToolUseHooks() throws IOException {
         String existing = "{\"hooks\":{\"PostToolUse\":[{\"matcher\":\"*\",\"hooks\":[]}]}}";
         String merged = ClaudeProcess.mergeSettingsJson(existing, 9000, null);
         String cleaned = ClaudeProcess.cleanedSettingsJson(merged);
@@ -574,7 +575,7 @@ class ClaudeProcessTest {
     }
 
     @Test
-    void testMergeReplacesOldHookMatcherAndKeepsUserHooks() {
+    void testMergeReplacesOldHookMatcherAndKeepsUserHooks() throws IOException {
         String existing = "{\"hooks\":{\"PreToolUse\":["
                 + "{\"matcher\":\"Edit|Write|MultiEdit\",\"hooks\":[]},"
                 + "{\"matcher\":\"Bash\",\"hooks\":[]}]}}";
@@ -585,7 +586,7 @@ class ClaudeProcessTest {
     }
 
     @Test
-    void testCleanupRemovesOldHookMatcher() {
+    void testCleanupRemovesOldHookMatcher() throws IOException {
         String existing = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Edit|Write|MultiEdit\",\"hooks\":[]}]}}";
         assertNull(ClaudeProcess.cleanedSettingsJson(existing));
     }

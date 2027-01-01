@@ -1,6 +1,7 @@
 package io.github.nbplugins.claudecodegui.process;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -25,9 +26,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
+import org.openide.awt.NotificationDisplayer;
 import org.openbeans.claude.netbeans.ClaudeCodeStatusService;
 import org.openide.util.Lookup;
 
@@ -274,19 +277,12 @@ public final class ClaudeProcess {
             } else {
                 LOG.info("MCP integration disabled by user preference; skipping --mcp-config");
             }
-            try {
-                writeSettingsLocalJson(workingDir, port, profile);
-            } catch (IOException e) {
-                LOG.warning("Could not write .claude/settings.local.json: " + e.getMessage());
-            }
         }
 
-        // Independent of the MCP server: the plan mode setting applies to every session
-        try {
-            applyPlanModeSetting(workingDir, ClaudeCodePreferences.isPlanModeEnabled(), this);
-        } catch (IOException e) {
-            LOG.warning("Could not apply the plan mode setting: " + e.getMessage());
-        }
+        // The plan mode setting applies to every session, with or without the MCP server
+        installSettings(workingDir,
+                mcp != null && mcp.isServerRunning() ? mcp.getServerPort() : null,
+                profile, ClaudeCodePreferences.isPlanModeEnabled(), this, ClaudeProcess::notifyUser);
 
         boolean started = false;
         try {
@@ -480,17 +476,95 @@ public final class ClaudeProcess {
         String dir = workingDir;
         workingDir = null;
         if (dir != null) {
+            removeSettings(dir, this, ClaudeProcess::notifyUser);
+        }
+    }
+
+    private static void notifyUser(String title, String details) {
+        NotificationDisplayer.getDefault().notify(title,
+                NotificationDisplayer.Priority.HIGH.getIcon(), details, null,
+                NotificationDisplayer.Priority.HIGH);
+    }
+
+    /**
+     * Adds the plugin's entries and the plan mode setting to the session's
+     * {@code settings.local.json}. A file that cannot be updated is left as it
+     * is, and the user is told what the session goes without.
+     *
+     * @param workingDir  the session working directory
+     * @param port        the MCP/hook server port, or {@code null} if it is not running
+     * @param profile     the connection profile, may be {@code null}
+     * @param planEnabled whether plan mode is enabled
+     * @param owner       the session, see {@link #applyPlanModeSetting}
+     * @param warn        receives the title and the text of a warning
+     */
+    static void installSettings(String workingDir, Integer port, ClaudeProfile profile,
+                                boolean planEnabled, Object owner,
+                                BiConsumer<String, String> warn) {
+        if (port != null) {
             try {
-                restorePlanModeSetting(dir, this);
+                writeSettingsLocalJson(workingDir, port, profile);
             } catch (IOException e) {
-                LOG.warning("Could not restore the plan mode setting: " + e.getMessage());
-            }
-            try {
-                cleanupSettingsLocalJson(dir);
-            } catch (IOException e) {
-                LOG.warning("Could not clean up .claude/settings.local.json: " + e.getMessage());
+                LOG.warning("Could not write .claude/settings.local.json: " + SettingsWarnings.reason(e));
+                warn.accept(SettingsWarnings.title(workingDir),
+                        SettingsWarnings.notAdded(workingDir, e, usesApiKeyHelper(profile)));
+                return; // the plan mode setting must not rewrite the file either
             }
         }
+        try {
+            applyPlanModeSetting(workingDir, planEnabled, owner);
+        } catch (IOException e) {
+            LOG.warning("Could not apply the plan mode setting: " + SettingsWarnings.reason(e));
+            warn.accept(SettingsWarnings.title(workingDir),
+                    SettingsWarnings.planModeNotApplied(workingDir, e));
+        }
+    }
+
+    /**
+     * Takes back what {@link #installSettings} added. Warns if entries of the
+     * plugin have to stay in a file that cannot be updated.
+     *
+     * @param workingDir the session working directory
+     * @param owner      the session that has stopped
+     * @param warn       receives the title and the text of a warning
+     */
+    static void removeSettings(String workingDir, Object owner, BiConsumer<String, String> warn) {
+        IOException planFailure = null;
+        IOException cleanupFailure = null;
+        try {
+            restorePlanModeSetting(workingDir, owner);
+        } catch (IOException e) {
+            LOG.warning("Could not restore the plan mode setting: " + SettingsWarnings.reason(e));
+            planFailure = e;
+        }
+        try {
+            cleanupSettingsLocalJson(workingDir);
+        } catch (IOException e) {
+            LOG.warning("Could not clean up .claude/settings.local.json: " + SettingsWarnings.reason(e));
+            cleanupFailure = e;
+        }
+        if (planFailure == null && cleanupFailure == null) {
+            return;
+        }
+        String content = "";
+        try {
+            // Any bytes decode as Latin-1, and the entries looked for are ASCII
+            content = Files.readString(Path.of(workingDir, ".claude", "settings.local.json"),
+                    StandardCharsets.ISO_8859_1);
+        } catch (IOException e) {
+            LOG.warning("Could not read .claude/settings.local.json: " + e.getMessage());
+        }
+        boolean hooks = content.contains("127.0.0.1") && content.contains("/permission-request");
+        if (hooks || planFailure != null) {
+            warn.accept(SettingsWarnings.title(workingDir), SettingsWarnings.notRemoved(workingDir,
+                    cleanupFailure != null ? cleanupFailure : planFailure,
+                    hooks && content.contains("\"apiKeyHelper\"")));
+        }
+    }
+
+    /** Whether the profile's API key reaches claude through this settings file. */
+    private static boolean usesApiKeyHelper(ClaudeProfile profile) {
+        return profile != null && !profile.getApiKey().isBlank() && profile.getBaseUrl().isBlank();
     }
 
     /**
@@ -570,18 +644,18 @@ public final class ClaudeProcess {
      *       pointing to the hook URL for {@code port}.  Other entries are kept.</li>
      * </ul>
      *
-     * <p>Falls back to a fresh minimal JSON if {@code existingJson} cannot be
-     * parsed.
-     *
      * @param existingJson current file content (may be {@code "{}"} for a new file)
      * @param port         the MCP/hook server port
      * @return merged JSON string
+     * @throws IOException if {@code existingJson} cannot be parsed or is not shaped
+     *         like a settings file, so it must not be overwritten
      */
-    static String mergeSettingsJson(String existingJson, int port, ClaudeProfile profile) {
+    static String mergeSettingsJson(String existingJson, int port, ClaudeProfile profile)
+            throws IOException {
         try {
             ObjectNode root = existingJson == null || existingJson.isBlank()
                     ? MAPPER.createObjectNode()
-                    : (ObjectNode) MAPPER.readTree(existingJson);
+                    : parseSettings(existingJson);
 
             // Remove stale mcpServers.netbeans written by plugin < 0.19.22
             if (root.has("mcpServers")) {
@@ -675,19 +749,17 @@ public final class ClaudeProcess {
             root.set("permissions", permissions);
 
             // apiKeyHelper for CLAUDE_API (only apiKey set, no baseUrl)
-            if (profile != null && !profile.getApiKey().isBlank()
-                    && profile.getBaseUrl().isBlank()) {
+            if (usesApiKeyHelper(profile)) {
                 String key = profile.getApiKey().replace("\"", "\\\"");
                 root.put("apiKeyHelper", "echo " + key);
             } else {
                 root.remove("apiKeyHelper");
             }
 
-            return MAPPER.writeValueAsString(root);
+            return StyledJsonWriter.write(root, existingJson);
 
-        } catch (Exception e) {
-            LOG.warning("Could not merge settings JSON, using fresh: " + e.getMessage());
-            return buildSettingsLocalJson(port);
+        } catch (ClassCastException e) {
+            throw new IOException("a setting has an unexpected type", e);
         }
     }
 
@@ -737,7 +809,8 @@ public final class ClaudeProcess {
     static synchronized void applyPlanModeSetting(String workingDir, boolean planEnabled,
                                                   Object owner) throws IOException {
         Path cfg = planSettingsPath(workingDir);
-        ObjectNode root = Files.exists(cfg) ? readSettingsObject(cfg) : MAPPER.createObjectNode();
+        String previous = Files.exists(cfg) ? Files.readString(cfg, StandardCharsets.UTF_8) : null;
+        ObjectNode root = previous != null ? readSettingsObject(cfg) : MAPPER.createObjectNode();
         ObjectNode plugins = root.get("enabledPlugins") instanceof ObjectNode node
                 ? node : root.putObject("enabledPlugins");
         Optional<JsonNode> current = Optional.ofNullable(plugins.get(PLAN_PLUGIN));
@@ -755,7 +828,7 @@ public final class ClaudeProcess {
         try {
             plugins.put(PLAN_PLUGIN, !planEnabled);
             Files.createDirectories(cfg.getParent());
-            Files.writeString(cfg, MAPPER.writeValueAsString(root), StandardCharsets.UTF_8);
+            Files.writeString(cfg, StyledJsonWriter.write(root, previous), StandardCharsets.UTF_8);
         } catch (IOException e) {
             // The file still holds what the previous record describes
             ClaudeCodePreferences.setPlanOverrideRecord(key, previousRecord);
@@ -794,7 +867,7 @@ public final class ClaudeProcess {
             try {
                 undoPlanOverride(entry.getKey(), entry.getValue());
             } catch (IOException e) {
-                LOG.warning("Could not restore the plan mode setting: " + e.getMessage());
+                LOG.warning("Could not restore the plan mode setting: " + SettingsWarnings.reason(e));
             }
         }
     }
@@ -820,7 +893,8 @@ public final class ClaudeProcess {
                 if (root.isEmpty()) {
                     Files.delete(cfg);
                 } else {
-                    Files.writeString(cfg, MAPPER.writeValueAsString(root), StandardCharsets.UTF_8);
+                    String previous = Files.readString(cfg, StandardCharsets.UTF_8);
+                    Files.writeString(cfg, StyledJsonWriter.write(root, previous), StandardCharsets.UTF_8);
                 }
             }
         }
@@ -872,7 +946,7 @@ public final class ClaudeProcess {
         try {
             restorePlanModeSetting(dir, this);
         } catch (IOException e) {
-            LOG.warning("Could not restore the plan mode setting: " + e.getMessage());
+            LOG.warning("Could not restore the plan mode setting: " + SettingsWarnings.reason(e));
         }
     }
 
@@ -891,10 +965,20 @@ public final class ClaudeProcess {
     }
 
     private static ObjectNode readSettingsObject(Path cfg) throws IOException {
-        if (MAPPER.readTree(Files.readString(cfg, StandardCharsets.UTF_8)) instanceof ObjectNode root) {
+        return parseSettings(Files.readString(cfg, StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Parses a settings file, with or without a byte order mark. Anything that a
+     * rewrite would lose, including text after the object, is an error.
+     */
+    private static ObjectNode parseSettings(String content) throws IOException {
+        String json = content.startsWith("\uFEFF") ? content.substring(1) : content;
+        if (MAPPER.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                .readTree(json) instanceof ObjectNode root) {
             return root;
         }
-        throw new IOException("Not a JSON object: " + cfg);
+        throw new IOException("it does not hold a JSON object");
     }
 
     // -------------------------------------------------------------------------
@@ -948,10 +1032,12 @@ public final class ClaudeProcess {
      *
      * @param existingJson current file content
      * @return cleaned JSON string, or {@code null} to indicate «delete the file»
+     * @throws IOException if {@code existingJson} cannot be parsed or is not shaped
+     *         like a settings file, so it must be left as it is
      */
-    static String cleanedSettingsJson(String existingJson) {
+    static String cleanedSettingsJson(String existingJson) throws IOException {
         try {
-            ObjectNode root = (ObjectNode) MAPPER.readTree(existingJson);
+            ObjectNode root = parseSettings(existingJson);
 
             // Remove stale mcpServers.netbeans (backward compat with plugin < 0.19.22)
             if (root.has("mcpServers")) {
@@ -1016,11 +1102,10 @@ public final class ClaudeProcess {
                 }
             }
 
-            return root.isEmpty() ? null : MAPPER.writeValueAsString(root);
+            return root.isEmpty() ? null : StyledJsonWriter.write(root, existingJson);
 
-        } catch (Exception e) {
-            LOG.warning("Could not parse settings JSON for cleanup, deleting: " + e.getMessage());
-            return null;
+        } catch (ClassCastException e) {
+            throw new IOException("a setting has an unexpected type", e);
         }
     }
 
@@ -1244,21 +1329,5 @@ public final class ClaudeProcess {
         }
         if (!current.isEmpty()) result.add(current.toString());
         return result;
-    }
-
-    // 127.0.0.1 is used instead of localhost — see comment in mergeSettingsJson.
-    private static String buildSettingsLocalJson(int port) {
-        return "{"
-                + "\"hooks\":{"
-                + "\"PreToolUse\":["
-                + "{\"matcher\":\"" + OUR_HOOK_MATCHER + "\","
-                + "\"hooks\":[{\"type\":\"http\",\"url\":\"http://127.0.0.1:" + port + "/hook\"}]}],"
-                + "\"Stop\":["
-                + "{\"matcher\":\".*\","
-                + "\"hooks\":[{\"type\":\"http\",\"url\":\"http://127.0.0.1:" + port + "/stop\"}]}],"
-                + "\"PermissionRequest\":["
-                + "{\"matcher\":\".*\","
-                + "\"hooks\":[{\"type\":\"http\",\"url\":\"http://127.0.0.1:" + port + "/permission-request\"}]}]"
-                + "}}";
     }
 }
