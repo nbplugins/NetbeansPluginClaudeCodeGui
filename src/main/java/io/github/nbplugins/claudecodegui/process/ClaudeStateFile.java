@@ -8,7 +8,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFileAttributeView;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Claude Code's own state file, usually {@code .claude.json}. It holds the login
@@ -25,14 +29,16 @@ final class ClaudeStateFile {
     }
 
     /**
-     * @param env environment of the claude process
+     * @param env        environment of the claude process
+     * @param workingDir directory the process starts in; relative paths of the
+     *                   environment are relative to it
      * @return the state file that process uses
      */
-    static Path path(Map<String, String> env) {
-        return path(env, System.getProperty("os.name", "").startsWith("Windows"));
+    static Path path(Map<String, String> env, String workingDir) {
+        return path(env, workingDir, System.getProperty("os.name", "").startsWith("Windows"));
     }
 
-    static Path path(Map<String, String> env, boolean windows) {
+    static Path path(Map<String, String> env, String workingDir, boolean windows) {
         // As Node resolves the home directory: HOME is ignored on Windows
         String home = env.get(windows ? "USERPROFILE" : "HOME");
         if (home == null || home.isBlank()) {
@@ -40,13 +46,14 @@ final class ClaudeStateFile {
         }
         String configured = env.get("CLAUDE_CONFIG_DIR");
         boolean isDefault = configured == null || configured.isBlank();
-        Path config = isDefault ? Path.of(home, ".claude") : Path.of(configured);
+        Path session = Path.of(workingDir);
+        Path config = session.resolve(isDefault ? Path.of(home, ".claude") : Path.of(configured));
         // An older file that Claude Code still prefers, unless it is empty
         Path legacy = config.resolve(".config.json");
         if (legacy.toFile().length() > 0) {
             return legacy;
         }
-        return (isDefault ? Path.of(home) : config).resolve(".claude.json");
+        return (isDefault ? session.resolve(home) : config).resolve(".claude.json");
     }
 
     /**
@@ -68,21 +75,33 @@ final class ClaudeStateFile {
         }
         Path dir = file.toAbsolutePath().getParent();
         Files.createDirectories(dir);
-        // The lock Claude Code holds while it saves the file
-        Path lock = dir.resolve(file.getFileName() + ".lock");
-        try {
-            Files.createDirectory(lock);
-        } catch (FileAlreadyExistsException e) {
-            throw new IOException("it is locked by a running claude", e);
+        Path target = Files.exists(file) ? file.toRealPath() : file;
+        // The locks Claude Code holds while it saves the file: one per path it
+        // opens the file by, so a link and its target have their own
+        Set<Path> locks = new LinkedHashSet<>();
+        locks.add(dir.resolve(file.getFileName() + ".lock"));
+        if (Files.isSymbolicLink(file)) {
+            locks.add(target.resolveSibling(target.getFileName() + ".lock"));
         }
+        List<Path> taken = new ArrayList<>();
         try {
+            for (Path lock : locks) {
+                try {
+                    Files.createDirectory(lock);
+                } catch (FileAlreadyExistsException e) {
+                    throw new IOException("it is locked by a running claude", e);
+                }
+                taken.add(lock);
+            }
             // Read again: it may have been saved before the lock was taken
             String updated = contentWithKey(file);
             if (updated != null) {
-                replace(Files.exists(file) ? file.toRealPath() : file, updated);
+                replace(target, updated);
             }
         } finally {
-            Files.deleteIfExists(lock);
+            for (Path lock : taken) {
+                Files.deleteIfExists(lock);
+            }
         }
     }
 

@@ -179,7 +179,7 @@ public final class ClaudeProcess {
 
         if (ClaudeCodePreferences.isDiffPanelHidden()) {
             try {
-                ClaudeStateFile.hideDiffPanel(ClaudeStateFile.path(env));
+                ClaudeStateFile.hideDiffPanel(ClaudeStateFile.path(env, workingDir));
             } catch (IOException e) {
                 LOG.warning("Could not hide the diff panel in .claude.json: "
                         + SettingsWarnings.reason(e));

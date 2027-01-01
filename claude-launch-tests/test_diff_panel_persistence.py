@@ -37,7 +37,9 @@ class Profile:
         home = os.path.join(root, name)
         config = os.path.join(home, '.claude') if default else home
         os.makedirs(config)
-        self.env = {'HOME': home} if default else {'CLAUDE_CONFIG_DIR': config}
+        # USERPROFILE is where claude looks on Windows
+        self.env = ({'HOME': home, 'USERPROFILE': home} if default
+                    else {'CLAUDE_CONFIG_DIR': config})
         self.state_file = os.path.join(home, '.claude.json')
         self.onboarded = onboarded
         # The panel is a side pane of the fullscreen renderer

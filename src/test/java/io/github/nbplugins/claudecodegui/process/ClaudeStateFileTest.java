@@ -159,16 +159,48 @@ class ClaudeStateFileTest {
     }
 
     @Test
+    @DisabledOnOs(OS.WINDOWS) // symlinks
+    void symlinkedFileIsNotWrittenWhileItsTargetIsLocked() throws IOException {
+        Path targetDir = Files.createDirectory(dir.resolve("target"));
+        Path target = Files.writeString(targetDir.resolve("real.json"), "{\"a\":1}");
+        Path link = Files.createSymbolicLink(dir.resolve(".claude.json"), target);
+        // Held by a session that uses the target path
+        Path lock = Files.createDirectory(targetDir.resolve("real.json.lock"));
+
+        assertThrows(IOException.class, () -> ClaudeStateFile.hideDiffPanel(link));
+
+        assertEquals("{\"a\":1}", Files.readString(target));
+        assertTrue(Files.isDirectory(lock), "someone else's lock stays");
+        assertFalse(Files.exists(dir.resolve(".claude.json.lock")), "our own is released");
+    }
+
+    @Test
+    void relativeConfigDirIsResolvedAsTheSessionSeesIt() throws IOException {
+        Map<String, String> env = Map.of("CLAUDE_CONFIG_DIR", "cfg");
+
+        assertEquals(dir.resolve("cfg/.claude.json"), ClaudeStateFile.path(env, dir.toString()));
+
+        Path legacy = Files.createDirectories(dir.resolve("cfg")).resolve(".config.json");
+        Files.writeString(legacy, "{}");
+        assertEquals(legacy, ClaudeStateFile.path(env, dir.toString()));
+    }
+
+    @Test
     void pathFollowsTheProcessEnvironment() {
         Map<String, String> homes = Map.of("HOME", "/home/u", "USERPROFILE", "/users/w");
-        assertEquals(Path.of("/home/u", ".claude.json"), ClaudeStateFile.path(homes, false));
-        assertEquals(Path.of("/users/w", ".claude.json"), ClaudeStateFile.path(homes, true));
-        assertEquals(Path.of("/cfg", ".claude.json"), ClaudeStateFile.path(
-                Map.of("CLAUDE_CONFIG_DIR", "/cfg", "HOME", "/home/u"), false));
-        assertEquals(Path.of("/home/u", ".claude.json"), ClaudeStateFile.path(
-                Map.of("CLAUDE_CONFIG_DIR", "", "HOME", "/home/u"), false));
+        assertEquals(Path.of("/home/u", ".claude.json"), path(homes, false));
+        assertEquals(Path.of("/users/w", ".claude.json"), path(homes, true));
+        assertEquals(Path.of("/cfg", ".claude.json"),
+                path(Map.of("CLAUDE_CONFIG_DIR", "/cfg", "HOME", "/home/u"), false));
+        assertEquals(Path.of("/home/u", ".claude.json"),
+                path(Map.of("CLAUDE_CONFIG_DIR", "", "HOME", "/home/u"), false));
         assertEquals(Path.of(System.getProperty("user.home"), ".claude.json"),
-                ClaudeStateFile.path(Map.of("HOME", ""), false));
+                path(Map.of("HOME", ""), false));
+    }
+
+    /** The session directory does not matter for absolute paths. */
+    private Path path(Map<String, String> env, boolean windows) {
+        return ClaudeStateFile.path(env, dir.toString(), windows);
     }
 
     @Test
@@ -179,11 +211,11 @@ class ClaudeStateFileTest {
         Path inProfile = Files.createDirectories(dir.resolve("p")).resolve(".config.json");
 
         Files.writeString(inHome, "");
-        assertEquals(dir.resolve(".claude.json"), ClaudeStateFile.path(home, false));
+        assertEquals(dir.resolve(".claude.json"), path(home, false));
 
         Files.writeString(inHome, "{}");
         Files.writeString(inProfile, "{}");
-        assertEquals(inHome, ClaudeStateFile.path(home, false));
-        assertEquals(inProfile, ClaudeStateFile.path(profile, false));
+        assertEquals(inHome, path(home, false));
+        assertEquals(inProfile, path(profile, false));
     }
 }
