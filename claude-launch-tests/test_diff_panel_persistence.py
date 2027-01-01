@@ -175,6 +175,14 @@ def remove_key(claude, model, root, dump):
     report('session 2, key removed', session(claude, model, profile, cwd, dump, False))
 
 
+def legacy_config(claude, model, root, dump):
+    profile = Profile(root, 'legacy')
+    profile.state_file = os.path.join(os.path.dirname(profile.state_file), '.config.json')
+    cwd = profile.repo(root)
+    profile.add_key()
+    report('key in .config.json', session(claude, model, profile, cwd, dump, False))
+
+
 def new_json(claude, model, root, dump):
     for default in (False, True):
         profile = Profile(root, 'new-default' if default else 'new-dir', default, onboarded=False)
@@ -207,6 +215,7 @@ SCENARIOS = {
     'remember-closed': remember_closed,
     'reopen-then-close': reopen_then_close,
     'remove-key': remove_key,
+    'legacy-config': legacy_config,
     'new-json': new_json,
     'profiles': profiles,
 }

@@ -2,6 +2,8 @@ package io.github.nbplugins.claudecodegui.process;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -9,9 +11,10 @@ import java.nio.file.attribute.PosixFileAttributeView;
 import java.util.Map;
 
 /**
- * Claude Code's own state file, {@code .claude.json}. It holds the login and the
- * history, and Claude Code rewrites it itself, so the plugin only ever adds to
- * it: the text is kept byte for byte and replaced atomically.
+ * Claude Code's own state file, usually {@code .claude.json}. It holds the login
+ * and the history, and Claude Code rewrites it itself, so the plugin only ever
+ * adds to it: the text is kept byte for byte, Claude Code's lock is taken and
+ * the file is replaced atomically.
  */
 final class ClaudeStateFile {
 
@@ -26,40 +29,75 @@ final class ClaudeStateFile {
      * @return the state file that process uses
      */
     static Path path(Map<String, String> env) {
-        String config = env.get("CLAUDE_CONFIG_DIR");
-        if (config != null && !config.isBlank()) {
-            return Path.of(config, ".claude.json");
+        return path(env, System.getProperty("os.name", "").startsWith("Windows"));
+    }
+
+    static Path path(Map<String, String> env, boolean windows) {
+        // As Node resolves the home directory: HOME is ignored on Windows
+        String home = env.get(windows ? "USERPROFILE" : "HOME");
+        if (home == null || home.isBlank()) {
+            home = System.getProperty("user.home");
         }
-        String home = env.getOrDefault("HOME",
-                env.getOrDefault("USERPROFILE", System.getProperty("user.home")));
-        return Path.of(home, ".claude.json");
+        String configured = env.get("CLAUDE_CONFIG_DIR");
+        boolean isDefault = configured == null || configured.isBlank();
+        Path config = isDefault ? Path.of(home, ".claude") : Path.of(configured);
+        // An older file that Claude Code still prefers, unless it is empty
+        Path legacy = config.resolve(".config.json");
+        if (legacy.toFile().length() > 0) {
+            return legacy;
+        }
+        return (isDefault ? Path.of(home) : config).resolve(".claude.json");
     }
 
     /**
      * Keeps Claude Code's diff panel closed unless the file already says how it
-     * should be: a value set by the user or by Claude Code is never changed.
+     * should be: a value set by the user or by Claude Code is never changed. An
+     * empty file, or a missing one with backups, is not touched either: Claude
+     * Code then tells the user how to restore it.
      *
      * @param file the state file, see {@link #path}
-     * @throws IOException if the file cannot be read, parsed or written; it is
-     *         then left as it is
+     * @throws IOException if the file cannot be read, parsed, locked or written;
+     *         it is then left as it is
      */
     static synchronized void hideDiffPanel(Path file) throws IOException {
+        if (Files.isSymbolicLink(file) && !Files.exists(file)) {
+            throw new IOException("it is a link to a missing file");
+        }
+        Path dir = file.toAbsolutePath().getParent();
+        Files.createDirectories(dir);
+        // The lock Claude Code holds while it saves the file
+        Path lock = dir.resolve(file.getFileName() + ".lock");
+        try {
+            Files.createDirectory(lock);
+        } catch (FileAlreadyExistsException e) {
+            throw new IOException("it is locked by a running claude", e);
+        }
+        try {
+            addKey(file);
+        } finally {
+            Files.delete(lock);
+        }
+    }
+
+    private static void addKey(Path file) throws IOException {
         boolean exists = Files.exists(file);
-        String content = exists ? Files.readString(file, StandardCharsets.UTF_8) : "";
+        if (!exists && hasBackups(file.toAbsolutePath().getParent())) {
+            return;
+        }
+        String content = exists ? Files.readString(file, StandardCharsets.UTF_8) : "{}";
         String bom = content.startsWith("\uFEFF") ? "\uFEFF" : "";
         String json = content.substring(bom.length());
-        boolean empty = json.isBlank();
-        if (!empty) {
-            var root = ClaudeProcess.parseSettings(json);
-            if (root.has(DIFF_PANEL_KEY)) {
-                return;
-            }
-            empty = root.isEmpty();
+        if (json.isBlank()) {
+            return;
+        }
+        var root = ClaudeProcess.parseSettings(json);
+        if (root.has(DIFF_PANEL_KEY)) {
+            return;
         }
 
         String member = "\"" + DIFF_PANEL_KEY + "\": false";
         String updated;
-        if (empty) {
+        if (root.isEmpty()) {
             updated = "{\n  " + member + "\n}\n";
         } else {
             // First member, indented like the one that follows it
@@ -74,11 +112,24 @@ final class ClaudeStateFile {
         replace(exists ? file.toRealPath() : file, bom + updated);
     }
 
+    /** Backups are in {@code backups/} of the config directory. */
+    private static boolean hasBackups(Path dir) throws IOException {
+        for (Path backups : new Path[] {dir.resolve("backups"), dir.resolve(".claude/backups")}) {
+            if (Files.isDirectory(backups)) {
+                try (DirectoryStream<Path> found =
+                        Files.newDirectoryStream(backups, ".claude.json.backup*")) {
+                    if (found.iterator().hasNext()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     private static void replace(Path file, String content) throws IOException {
-        Path dir = file.toAbsolutePath().getParent();
-        Files.createDirectories(dir);
         // Readable by the owner only, like the file claude writes
-        Path temp = Files.createTempFile(dir, ".claude.json.", ".tmp");
+        Path temp = Files.createTempFile(file.toAbsolutePath().getParent(), ".claude.json.", ".tmp");
         try {
             Files.writeString(temp, content, StandardCharsets.UTF_8);
             var attributes = Files.getFileAttributeView(file, PosixFileAttributeView.class);

@@ -12,10 +12,7 @@ import java.util.List;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import io.github.nbplugins.claudecodegui.settings.ClaudeCodePreferences;
 import org.junit.jupiter.api.io.TempDir;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -23,17 +20,6 @@ import static org.junit.jupiter.api.Assertions.*;
  * Unit tests for {@link ClaudeProcess}.
  */
 class ClaudeProcessTest {
-
-    /** {@code start()} would otherwise write to the developer's own {@code ~/.claude.json}. */
-    @BeforeEach
-    void keepTheUsersStateFile() {
-        ClaudeCodePreferences.setDiffPanelHidden(false);
-    }
-
-    @AfterEach
-    void restoreTheDiffPanelSetting() {
-        ClaudeCodePreferences.setDiffPanelHidden(ClaudeCodePreferences.DEFAULT_HIDE_DIFF_PANEL);
-    }
 
     @Test
     void testStartRejectsBlankDir() {

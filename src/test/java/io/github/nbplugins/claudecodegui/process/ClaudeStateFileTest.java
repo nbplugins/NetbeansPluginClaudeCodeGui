@@ -38,9 +38,10 @@ class ClaudeStateFileTest {
     }
 
     @Test
-    void emptyContentGetsAnObjectWithTheKey() throws IOException {
+    void emptyObjectGetsTheKeyButAnEmptyFileIsLeftToClaude() throws IOException {
         String expected = "{\n  \"diffSidebarOpen\": false\n}\n";
-        assertEquals(expected, hideIn(""));
+        assertEquals("", hideIn(""));
+        assertEquals("\n", hideIn("\n"));
         assertEquals(expected, hideIn("{}"));
         assertEquals(expected, hideIn("{\n}\n"));
     }
@@ -92,14 +93,75 @@ class ClaudeStateFileTest {
     }
 
     @Test
+    void missingFileWithBackupsIsNotCreated() throws IOException {
+        for (String backups : new String[] {"backups", ".claude/backups"}) {
+            Path home = dir.resolve(backups.replace("/", "-"));
+            Files.createDirectories(home.resolve(backups));
+            Files.writeString(home.resolve(backups).resolve(".claude.json.backup.1"), "{}");
+
+            ClaudeStateFile.hideDiffPanel(home.resolve(".claude.json"));
+
+            assertFalse(Files.exists(home.resolve(".claude.json")), backups);
+            assertFalse(Files.exists(home.resolve(".claude.json.lock")), backups);
+        }
+    }
+
+    @Test
+    void lockedFileIsLeftToItsOwner() throws IOException {
+        Path file = Files.writeString(dir.resolve(".claude.json"), "{\"a\":1}");
+        Path lock = Files.createDirectory(dir.resolve(".claude.json.lock"));
+
+        assertThrows(IOException.class, () -> ClaudeStateFile.hideDiffPanel(file));
+
+        assertEquals("{\"a\":1}", Files.readString(file));
+        assertTrue(Files.isDirectory(lock), "someone else's lock stays");
+    }
+
+    @Test
+    void ownLockIsReleasedEvenOnFailure() throws IOException {
+        Path file = Files.writeString(dir.resolve(".claude.json"), "broken");
+
+        assertThrows(IOException.class, () -> ClaudeStateFile.hideDiffPanel(file));
+
+        assertFalse(Files.exists(dir.resolve(".claude.json.lock")));
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS) // symlinks
+    void danglingSymlinkIsNotReplaced() throws IOException {
+        Path link = Files.createSymbolicLink(dir.resolve(".claude.json"), dir.resolve("unmounted"));
+
+        assertThrows(IOException.class, () -> ClaudeStateFile.hideDiffPanel(link));
+
+        assertTrue(Files.isSymbolicLink(link));
+    }
+
+    @Test
     void pathFollowsTheProcessEnvironment() {
+        Map<String, String> homes = Map.of("HOME", "/home/u", "USERPROFILE", "/users/w");
+        assertEquals(Path.of("/home/u", ".claude.json"), ClaudeStateFile.path(homes, false));
+        assertEquals(Path.of("/users/w", ".claude.json"), ClaudeStateFile.path(homes, true));
         assertEquals(Path.of("/cfg", ".claude.json"), ClaudeStateFile.path(
-                Map.of("CLAUDE_CONFIG_DIR", "/cfg", "HOME", "/home/u")));
+                Map.of("CLAUDE_CONFIG_DIR", "/cfg", "HOME", "/home/u"), false));
         assertEquals(Path.of("/home/u", ".claude.json"), ClaudeStateFile.path(
-                Map.of("CLAUDE_CONFIG_DIR", "", "HOME", "/home/u")));
-        assertEquals(Path.of("/users/w", ".claude.json"), ClaudeStateFile.path(
-                Map.of("USERPROFILE", "/users/w")));
+                Map.of("CLAUDE_CONFIG_DIR", "", "HOME", "/home/u"), false));
         assertEquals(Path.of(System.getProperty("user.home"), ".claude.json"),
-                ClaudeStateFile.path(Map.of()));
+                ClaudeStateFile.path(Map.of("HOME", ""), false));
+    }
+
+    @Test
+    void olderConfigFileWinsUnlessEmpty() throws IOException {
+        Map<String, String> home = Map.of("HOME", dir.toString());
+        Map<String, String> profile = Map.of("CLAUDE_CONFIG_DIR", dir.resolve("p").toString());
+        Path inHome = Files.createDirectories(dir.resolve(".claude")).resolve(".config.json");
+        Path inProfile = Files.createDirectories(dir.resolve("p")).resolve(".config.json");
+
+        Files.writeString(inHome, "");
+        assertEquals(dir.resolve(".claude.json"), ClaudeStateFile.path(home, false));
+
+        Files.writeString(inHome, "{}");
+        Files.writeString(inProfile, "{}");
+        assertEquals(inHome, ClaudeStateFile.path(home, false));
+        assertEquals(inProfile, ClaudeStateFile.path(profile, false));
     }
 }
