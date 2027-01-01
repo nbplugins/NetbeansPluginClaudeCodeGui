@@ -234,4 +234,45 @@ class BashFileWriteDetectorTest {
     void passesCommandsThatDoNotEditTheProject(String command) {
         assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "python3 -c \"import json; json.dump({}, open('file.txt', encoding='utf-8', mode='w'))\"",
+        "python3 -c \"open(mode='w', file='file.txt').write('x')\"",
+        "python3 -c \"open(os.path.join('a', 'b'), 'w').write('x')\"",
+        "python3 -c \"m='w'; open('file.txt', m)\"",
+        "python3 -c \"import io; io.open('file.txt', 'a')\"",
+        "python3 -c \"from pathlib import Path; Path('file.txt').open(encoding='utf-8', mode='w')\"",
+        "node -e \"require('fs').openSync('file.txt', 'w')\"",
+        "node -e \"require('fs').open('file.txt', 'a+', () => {})\"",
+        "node -e \"require('fs').promises.open('file.txt', 'r+')\"",
+    })
+    void rejectsWritableOpens(String command) {
+        assertEquals(Verdict.REJECT, classify(command, true).verdict(), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "python3 -c \"open('file.txt', encoding='utf-8').read()\"",
+        "python3 -c \"open('file.txt', 'r', newline='')\"",
+        "python3 -c \"open('$OUT/x', encoding='utf-8', mode='w').write('x')\"",
+        "node -e \"require('fs').openSync('file.txt')\"",
+        "node -e \"require('fs').openSync('file.txt', 'r')\"",
+        "node -e \"require('fs').openSync('$OUT/x', 'w')\"",
+    })
+    void passesReadingAndOutsideOpens(String command) {
+        assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "cd $OUT && python3 -c \"import os; os.chdir('$PRJ'); open('file.txt','w').write('x')\"",
+        "cd $OUT && node -e \"process.chdir('$PRJ'); require('fs').writeFileSync('file.txt','x')\"",
+        "python3 -c \"open('file.txt', some_mode())\"",
+        "python3 -c \"open(*args)\"",
+        "node -e \"require('fs').openSync('file.txt', flags)\"",
+    })
+    void asksWhenTheTargetOrModeIsUnknown(String command) {
+        assertEquals(Verdict.ASK, verdict(command), command);
+    }
 }

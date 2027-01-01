@@ -70,16 +70,20 @@ public final class BashFileWriteDetector {
     private static final Pattern SCRIPT_BULK = Pattern.compile(
             "\\b(glob|iglob|rglob|walk|iterdir|listdir|scandir|readdir|readdirSync)\\s*\\(");
 
-    /** {@code open(target, 'w')}; group 1 is the target expression. */
-    private static final Pattern PY_OPEN_WRITE = Pattern.compile(
-            "\\bopen\\s*\\(\\s*((?:[^(),]|\\([^()]*\\))+?)\\s*,\\s*(?:mode\\s*=\\s*)?['\"][rbtU]*[wax+][rbtU+]*['\"]");
+    /** A call of {@code open}; group 1 is the receiver of a method call, if any. */
+    private static final Pattern PY_OPEN = Pattern.compile("(?:(\\w+|[)\\]])\\s*\\.\\s*)?\\bopen\\s*\\(");
+    /** Modules whose {@code open} takes the file first, like the builtin. */
+    private static final Set<String> PY_OPEN_MODULES = Set.of("io", "codecs", "gzip", "bz2", "lzma", "builtins");
+    private static final Pattern PY_MODE = Pattern.compile("['\"][rwaxbtU+]+['\"]");
+    private static final Pattern KEYWORD = Pattern.compile("([A-Za-z_]\\w*)\\s*=(?!=)\\s*(.*)", Pattern.DOTALL);
+    private static final Pattern JS_OPEN = Pattern.compile("\\b(?:openSync|open)\\s*\\(");
     /** {@code path.write_text(...)}; group 1 is the literal of {@code Path('literal')}, if any. */
     private static final Pattern PY_PATH_WRITE = Pattern.compile(
             "(?:\\bPath\\(\\s*(['\"][^'\"]*['\"])\\s*\\))?\\s*\\.\\s*(?:write_text|write_bytes)\\s*\\(");
     private static final Pattern PY_OTHER_WRITE = Pattern.compile(
-            "\\.open\\s*\\(\\s*(?:mode\\s*=\\s*)?['\"][rbt]*[wax+]|\\binplace\\s*=\\s*(True|1)\\b");
+            "\\binplace\\s*=\\s*(True|1)\\b");
     private static final Pattern PY_RISK = Pattern.compile(
-            "\\bsubprocess\\b|\\bshutil\\b|\\bos\\s*\\.\\s*(system|popen|exec\\w*|spawn\\w*|rename|renames|replace"
+            "\\bsubprocess\\b|\\bshutil\\b|\\bchdir\\b|\\bos\\s*\\.\\s*(system|popen|exec\\w*|spawn\\w*|rename|renames|replace"
             + "|remove|unlink|rmdir|removedirs|mkdir|makedirs|symlink|link|truncate|chmod|write|open)\\b"
             + "|\\.(rename|unlink|rmdir|mkdir|touch|symlink_to|hardlink_to|extract|extractall)\\s*\\("
             + "|(?<![\\w.])(exec|eval|compile|__import__)\\s*\\("
@@ -102,7 +106,7 @@ public final class BashFileWriteDetector {
     /** A name listed in a destructuring or import clause, which does not write by itself. */
     private static final Pattern JS_BINDING = Pattern.compile("\\G\\s*(,[\\w\\s,]*)?}\\s*(=|from\\b)");
     private static final Pattern JS_RISK = Pattern.compile(
-            "\\bchild_process\\b|\\b(rename|unlink|rmdir|rm|cp|copyFile|mkdir|truncate|symlink)(Sync)?\\s*\\("
+            "\\bchild_process\\b|\\bchdir\\b|\\.openSync\\b(?!\\s*\\()|\\b(ftruncate|chmod|chown|link|writev|mkdtemp|rename|unlink|rmdir|rm|cp|copyFile|mkdir|truncate|symlink)(Sync)?\\s*\\("
             + "|(?<![\\w.])eval\\s*\\(");
     private static final Pattern JS_IMPORT = Pattern.compile(
             "(?:\\brequire\\s*\\(|\\bimport\\s*\\(|\\bfrom)\\s*['\"]([^'\"]+)['\"]");
@@ -469,9 +473,40 @@ public final class BashFileWriteDetector {
 
     private Result python(String code, boolean bulk) {
         bulk |= SCRIPT_BULK.matcher(code).find();
-        Matcher open = PY_OPEN_WRITE.matcher(code);
+        boolean writesElsewhere = false;
+        boolean unknownOpen = false;
+        Matcher open = PY_OPEN.matcher(code);
         while (open.find()) {
-            if (isProjectExpression(open.group(1), code)) return edit(bulk);
+            String receiver = open.group(1);
+            if ("os".equals(receiver)) continue; // judged by PY_RISK
+            boolean method = receiver != null && !PY_OPEN_MODULES.contains(receiver);
+            List<String> arguments = arguments(code, open.end());
+            List<String> positional = new ArrayList<>();
+            Map<String, String> keywords = new HashMap<>();
+            for (String argument : arguments) {
+                Matcher keyword = KEYWORD.matcher(argument);
+                if (keyword.matches()) keywords.put(keyword.group(1), keyword.group(2));
+                else positional.add(argument);
+            }
+            boolean unpacked = positional.stream().anyMatch(argument -> argument.startsWith("*"));
+            String target = method ? null
+                    : keywords.getOrDefault("file", positional.isEmpty() ? null : positional.get(0));
+            String mode = keywords.get("mode");
+            if (mode == null && method && !positional.isEmpty() && PY_MODE.matcher(positional.get(0)).matches()) {
+                mode = positional.get(0);
+            } else if (mode == null && !method && positional.size() > 1) {
+                mode = positional.get(1);
+            }
+            if (mode == null && !unpacked) continue; // opened for reading
+            String value = mode == null ? null : literalValue(mode, code, 0);
+            if (value != null && !value.matches(".*[wax+].*")) continue;
+            if (target != null && !unpacked && !isProjectExpression(target, code)) {
+                writesElsewhere = true;
+            } else if (value == null) {
+                unknownOpen = true;
+            } else {
+                return edit(bulk);
+            }
         }
         Matcher pathWrite = PY_PATH_WRITE.matcher(code);
         while (pathWrite.find()) {
@@ -480,9 +515,8 @@ public final class BashFileWriteDetector {
         if (PY_OTHER_WRITE.matcher(code).find()) return edit(bulk);
 
         // open(...).write() to a target outside the project is not a reason to ask
-        String rest = PY_OPEN_WRITE.matcher(code).find()
-                ? code.replaceAll("\\.write(lines)?\\s*\\(", "(") : code;
-        if (PY_RISK.matcher(rest).find()) return new Result(Verdict.ASK, code);
+        String rest = writesElsewhere ? code.replaceAll("\\.write(lines)?\\s*\\(", "(") : code;
+        if (unknownOpen || PY_RISK.matcher(rest).find()) return new Result(Verdict.ASK, code);
         Matcher imports = PY_IMPORT.matcher(code);
         while (imports.find()) {
             String names = imports.group(1) != null ? imports.group(1) : imports.group(2);
@@ -500,7 +534,20 @@ public final class BashFileWriteDetector {
 
     private Result javaScript(String code, boolean bulk) {
         if (writesProjectFile(code)) return edit(bulk || SCRIPT_BULK.matcher(code).find());
-        if (JS_RISK.matcher(code).find()) return new Result(Verdict.ASK, code);
+        boolean unknownOpen = false;
+        Matcher open = JS_OPEN.matcher(code);
+        while (code.contains("fs") && open.find()) {
+            List<String> arguments = arguments(code, open.end());
+            if (arguments.size() < 2) continue; // opened for reading
+            String flags = arguments.get(1);
+            if (flags.contains("=>") || flags.startsWith("function")) continue; // only a callback
+            String value = literalValue(flags, code, 0);
+            if (value != null && !value.matches(".*[wa+].*")) continue;
+            if (!isProjectExpression(arguments.get(0), code)) continue;
+            if (value == null) unknownOpen = true;
+            else return edit(bulk || SCRIPT_BULK.matcher(code).find());
+        }
+        if (unknownOpen || JS_RISK.matcher(code).find()) return new Result(Verdict.ASK, code);
         Matcher imports = JS_IMPORT.matcher(code);
         while (imports.find()) {
             if (!JS_SAFE_MODULES.contains(imports.group(1).replaceFirst("^node:", ""))) {
@@ -508,6 +555,40 @@ public final class BashFileWriteDetector {
             }
         }
         return Result.PASS;
+    }
+
+    /**
+     * Splits the arguments of a call at top-level commas, skipping brackets and
+     * string literals.
+     *
+     * @param code  script text
+     * @param start index just after the opening parenthesis of the call
+     */
+    private static List<String> arguments(String code, int start) {
+        List<String> arguments = new ArrayList<>();
+        int depth = 0;
+        int from = start;
+        char quote = 0;
+        int i = start;
+        for (; i < code.length(); i++) {
+            char c = code.charAt(i);
+            if (quote != 0) {
+                if (c == '\\') i++;
+                else if (c == quote) quote = 0;
+            } else if (c == '\'' || c == '"' || c == '`') {
+                quote = c;
+            } else if (c == '(' || c == '[' || c == '{') {
+                depth++;
+            } else if (c == ')' || c == ']' || c == '}') {
+                if (depth-- == 0) break;
+            } else if (c == ',' && depth == 0) {
+                arguments.add(code.substring(from, i).trim());
+                from = i + 1;
+            }
+        }
+        String last = code.substring(Math.min(from, code.length()), Math.min(i, code.length())).trim();
+        if (!last.isEmpty()) arguments.add(last);
+        return arguments;
     }
 
     /** Whether Node code writes a file that is not known to be outside the project. */
@@ -539,7 +620,10 @@ public final class BashFileWriteDetector {
     private static String literalValue(String expression, String code, int depth) {
         if (depth > MAX_DEPTH) return null;
         StringBuilder value = new StringBuilder();
-        for (String part : expression.split("\\+")) {
+        String whole = expression.trim();
+        // A single literal may itself contain "+", as the mode 'r+' does
+        String[] parts = STRING_LITERAL.matcher(whole).matches() ? new String[] {whole} : whole.split("\\+");
+        for (String part : parts) {
             String term = part.trim();
             Matcher literal = STRING_LITERAL.matcher(term);
             if (literal.matches()) {

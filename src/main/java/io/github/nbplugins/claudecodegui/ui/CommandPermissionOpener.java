@@ -6,6 +6,8 @@ import java.awt.BorderLayout;
 import java.awt.Dimension;
 import java.awt.Font;
 import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import javax.swing.BorderFactory;
@@ -120,14 +122,34 @@ public final class CommandPermissionOpener {
 
     private static ClaudeSessionTab findSessionTab(String projectRoot) {
         if (projectRoot == null) return null;
+        List<ClaudeSessionTab> tabs = new ArrayList<>();
+        List<File> directories = new ArrayList<>();
         for (TopComponent tc : WindowManager.getDefault().getRegistry().getOpened()) {
-            if (tc instanceof ClaudeSessionTab tab) {
-                File dir = tab.getWorkingDirectory();
-                if (dir != null && FileDiffOpener.isFileUnderDirectory(projectRoot, dir.getAbsolutePath())) {
-                    return tab;
-                }
+            if (tc instanceof ClaudeSessionTab tab && tab.getWorkingDirectory() != null) {
+                tabs.add(tab);
+                directories.add(tab.getWorkingDirectory());
             }
         }
-        return null;
+        int index = closestDirectory(projectRoot, directories);
+        return index < 0 ? null : tabs.get(index);
+    }
+
+    /**
+     * Returns the index of the deepest directory that is the session root or
+     * contains it, or {@code -1}. Sessions may run in nested directories, so the
+     * first ancestor found is not necessarily the requesting session.
+     */
+    static int closestDirectory(String sessionRoot, List<File> directories) {
+        int best = -1;
+        int depth = -1;
+        for (int i = 0; i < directories.size(); i++) {
+            String directory = directories.get(i).getAbsolutePath();
+            int names = directories.get(i).toPath().toAbsolutePath().normalize().getNameCount();
+            if (names > depth && FileDiffOpener.isFileUnderDirectory(sessionRoot, directory)) {
+                best = i;
+                depth = names;
+            }
+        }
+        return best;
     }
 }
