@@ -4,6 +4,8 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Minimal splitter of a Bash command line into simple commands, aware of
@@ -44,6 +46,10 @@ final class ShellParser {
     private record PendingHeredoc(Command command, String delimiter, boolean stripTabs, boolean quoted) {}
 
     private enum Next { WORD, OUTPUT, INPUT, HEREDOC, HERESTRING, IGNORED }
+
+    /** The operator and delimiter of a here-document; group 2 is the delimiter. */
+    private static final Pattern HEREDOC_START =
+            Pattern.compile("<<(?!<)-?[ \\t]*\\\\?(['\"]?)([A-Za-z_][\\w-]*)\\1");
 
     private final String source;
     private final List<Command> commands = new ArrayList<>();
@@ -194,12 +200,26 @@ final class ShellParser {
         int depth = 0;
         int i = pos + 1;
         char quote = 0;
+        // "<<" in $((...)) is a shift
+        boolean arithmetic = source.startsWith("$((", pos);
+        List<String> delimiters = new ArrayList<>();
         for (; i < source.length(); i++) {
             char c = source.charAt(i);
             if (quote != 0) {
                 if (c == quote) quote = 0;
             } else if (c == '\'' || c == '"') {
                 quote = c;
+            } else if (!arithmetic && c == '<' && source.startsWith("<<", i)) {
+                Matcher heredoc = HEREDOC_START.matcher(source).region(i, source.length());
+                if (heredoc.lookingAt()) {
+                    delimiters.add(heredoc.group(2));
+                    i = heredoc.end() - 1;
+                } else {
+                    i += source.startsWith("<<<", i) ? 2 : 1;
+                }
+            } else if (c == '\n' && !delimiters.isEmpty()) {
+                // Here-document bodies are text: their quotes and parentheses do not count
+                i = skipBodies(i + 1, delimiters) - 1;
             } else if (c == '(') {
                 depth++;
             } else if (c == ')' && --depth == 0) {
@@ -214,6 +234,30 @@ final class ShellParser {
         }
         append('$');
         pos = i + 1;
+    }
+
+    /**
+     * Returns the index after the bodies of the here-documents starting at
+     * {@code from}, and clears the delimiters.
+     */
+    private int skipBodies(int from, List<String> delimiters) {
+        int i = from;
+        for (String delimiter : delimiters) {
+            while (i < source.length()) {
+                int end = source.indexOf('\n', i);
+                if (end < 0) end = source.length();
+                String line = source.substring(i, end).replaceFirst("^\t+", "");
+                // Bash also ends the document at "EOF)"
+                if (line.startsWith(delimiter + ")")) {
+                    i = source.indexOf(delimiter, i) + delimiter.length();
+                    break;
+                }
+                i = end + 1;
+                if (line.equals(delimiter)) break;
+            }
+        }
+        delimiters.clear();
+        return Math.min(i, source.length());
     }
 
     private void redirection() {

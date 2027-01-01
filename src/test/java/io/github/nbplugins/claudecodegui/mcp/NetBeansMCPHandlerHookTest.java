@@ -220,6 +220,14 @@ class NetBeansMCPHandlerHookTest {
     }
 
     @Test
+    void rejectionMentionsMassChangesOnlyWhenTheyAreAllowed() throws Exception {
+        assertTrue(bash("sed -i s/a/b/ f.txt", EditMode.DEFAULT)
+                .contains("\"Use the Edit or Write tool, except for small mass changes of the same kind\""));
+        ClaudeCodePreferences.setFileEditGuardMode(FileEditGuardMode.STRICT);
+        assertTrue(bash("sed -i s/a/b/ f.txt", EditMode.DEFAULT).contains("\"Use the Edit or Write tool\""));
+    }
+
+    @Test
     void guardIsInactiveInAPermissionModeItDoesNotKnow() throws Exception {
         assertEquals("{}", bash("sed -i s/a/b/ f.txt", "dontAsk"));
     }

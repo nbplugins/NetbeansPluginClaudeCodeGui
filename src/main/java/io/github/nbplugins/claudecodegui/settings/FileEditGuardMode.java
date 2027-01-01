@@ -38,6 +38,13 @@ public enum FileEditGuardMode {
         };
     }
 
+    /** @return what Claude is told when the guard rejects a command */
+    public String rejectReason() {
+        String reason = "Use the Edit or Write tool";
+        // Only the strict guard rejects mass changes too
+        return this == STRICT ? reason : reason + ", except for small mass changes of the same kind";
+    }
+
     @Override
     public String toString() {
         return label;

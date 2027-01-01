@@ -582,9 +582,6 @@ public class NetBeansMCPHandler {
         }
     }
 
-    /** Sent to Claude when a shell command that edits files is rejected. */
-    private static final String REJECT_REASON = "Use the Edit or Write tool";
-
     /**
      * Applies the file edit guard to a Bash command.
      *
@@ -613,7 +610,7 @@ public class NetBeansMCPHandler {
 
         switch (result.verdict()) {
             case REJECT -> {
-                return CompletableFuture.completedFuture(hookDenyJson(REJECT_REASON));
+                return CompletableFuture.completedFuture(hookDenyJson(guard.rejectReason()));
             }
             case ASK -> {
                 DiffTabTracker.PendingHook pending =

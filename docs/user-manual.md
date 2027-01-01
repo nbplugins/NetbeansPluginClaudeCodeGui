@@ -289,7 +289,7 @@ The diff panel appears either **embedded in the session tab** (replacing the inp
 
 ![Diff panel with permission bar](screenshots/diff-panel.png)
 
-The session tab holds one embedded request at a time: a request that arrives while another is waiting opens in a separate tab. A choice menu and a request may cover each other; whichever was covered returns when the other is answered. If you interrupt Claude with Esc or Ctrl+C, its waiting requests close (not when several sessions run in the same directory: close them yourself). After 10 minutes without an answer the panel closes and Claude Code shows its own prompt.
+The session tab holds one embedded request at a time: a request that arrives while another is waiting opens in a separate tab. A choice menu and a request may cover each other; whichever was covered returns when the other is answered. If you interrupt Claude with Esc or Ctrl+C, or stop or restart the session, its waiting requests close (not when several sessions run in the same directory: close them yourself). After 10 minutes without an answer the panel closes and Claude Code shows its own prompt.
 
 ### Permission bar
 
@@ -378,7 +378,7 @@ The guard acts only in **Plan** and **Manual** modes. In the other modes it does
 
 | Bash command | What happens |
 |--------------|--------------|
-| A direct edit of a project file: `sed -i`, `perl -i`, `ruby -i`, `awk -i inplace`, `>`, `>>` or `tee`, or Python or Node code that visibly writes it | Rejected; Claude is told to use Edit or Write |
+| A direct edit of a project file: `sed -i`, `perl -i`, `ruby -i`, `awk -i inplace`, `>`, `>>` or `tee`, or Python or Node code that visibly writes it | Rejected; Claude is told to use Edit or Write (and, unless the guard is strict, that small mass changes of the same kind are the exception) |
 | A command that may edit a file, but that the plugin cannot follow | **You are asked** |
 | Scripts inside the project, `python3 -m …`, builds, git and all other commands | Normal Claude Code permission rules |
 

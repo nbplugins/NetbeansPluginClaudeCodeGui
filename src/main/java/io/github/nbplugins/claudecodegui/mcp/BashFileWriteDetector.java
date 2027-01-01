@@ -378,8 +378,12 @@ public final class BashFileWriteDetector {
                         break;
                     }
                 }
-            } else {
+            } else if (sed) {
                 operands.add(arg);
+            } else {
+                // perl and ruby stop at the first operand: the rest, options included, is the script's
+                operands.addAll(args.subList(i, args.size()));
+                break;
             }
         }
         if (!inPlace) return Result.PASS;

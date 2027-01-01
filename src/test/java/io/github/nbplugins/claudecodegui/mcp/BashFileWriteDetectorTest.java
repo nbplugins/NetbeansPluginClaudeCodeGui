@@ -598,6 +598,30 @@ class BashFileWriteDetectorTest {
 
     @ParameterizedTest
     @ValueSource(strings = {
+        "git commit -m \"$(cat <<'EOF'\nFixed requests\n\nClaude doesn't wait (the hook isn't answered), so \"a -> b\" is shown.\nEOF\n)\"",
+        "git commit -m \"$(cat <<'EOF'\nFixed things\n\n1) Renamed \"foo -> bar\"\nEOF\n)\"",
+        "gh pr create --body \"$(cat <<-'END'\n\t(it isn't called) when `sed -i s/a/b/ Foo.java` runs\n\tEND\n)\"",
+        "gh pr create --body \"$(cat <<'EOF'\n1) \"x -> y\"\nEOF)\"",
+        "perl scripts/convert.pl -i input.txt",
+        "ruby tools/gen.rb -i schema.json -o $OUT/out",
+    })
+    void passesCommitMessagesAndScriptArguments(String command) {
+        assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "echo \"$(cat <<E\n)\nE\n)\"; sed -i s/a/b/ file.txt",
+        "echo $((1<<2))\nsed -i s/a/b/ file.txt",
+        "perl -i scripts/convert.pl file.txt",
+        "perl -pi -e 's/a/b/' a.txt b.txt",
+    })
+    void stillRejectsEditsNearThem(String command) {
+        assertEquals(Verdict.REJECT, classify(command, true).verdict(), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
         "ruby -i -pe 'sub(/a/, \"b\")' src/a.rb",
         "ruby -pi -e 'sub(/a/, \"b\")' src/a.rb",
         "awk -i inplace '{print $1}' file.txt",

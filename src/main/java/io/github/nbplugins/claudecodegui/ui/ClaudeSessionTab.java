@@ -1516,6 +1516,9 @@ public class ClaudeSessionTab extends TopComponent
         startRequestSeq++;
         pendingLaunchDir = null;
         pendingLaunchConfigDir = null;
+        // Requests of the stopped session must not outlive it: answered later,
+        // their Cancel would interrupt the next session of this directory
+        abandonPendingRequests();
         if (terminalWidget != null) {
             terminalWidget.close();
             terminalWidget = null;
@@ -1629,7 +1632,7 @@ public class ClaudeSessionTab extends TopComponent
         File directory = model.getWorkingDirectory();
         if (directory == null) return;
         for (TopComponent other : TopComponent.getRegistry().getOpened()) {
-            if (other != this && other instanceof ClaudeSessionTab tab
+            if (other != this && other instanceof ClaudeSessionTab tab && tab.isSessionActive()
                     && directory.equals(tab.getWorkingDirectory())) {
                 return;
             }
