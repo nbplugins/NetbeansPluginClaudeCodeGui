@@ -420,4 +420,17 @@ class BashFileWriteDetectorTest {
         String command = "if true; then ls; fi; cd /tmp; sed -i s/a/b/ file.txt";
         assertEquals(command, classify(command, false).script());
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "f() { cd $OUT; }; printf x > file.txt",
+        "F=$OUT/s; F=file.txt G=$F; printf x > \"$G\"",
+        "f=$OUT/s; for f in file.txt; do printf x > \"$f\"; done",
+        "f=$OUT/s; select f in file.txt; do echo > \"$f\"; break; done",
+        "f=$OUT/s; mapfile f < list; echo x > \"$f\"",
+        "f=$OUT/; f+=x; echo x > \"$f\"",
+    })
+    void stopsEditsThroughRebindingAndFunctions(String command) {
+        assertNotEquals(Verdict.PASS, classify(command, true).verdict(), command);
+    }
 }

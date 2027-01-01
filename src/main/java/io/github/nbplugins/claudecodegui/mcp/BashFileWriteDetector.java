@@ -281,7 +281,9 @@ public final class BashFileWriteDetector {
 
     /** Whether the command line gives the variable a value in one place only. */
     private boolean boundOnce(String name) {
-        Pattern binding = Pattern.compile("(?<![\\w$.{])" + name + "=|\\b(?:read|unset|-v)\\b[^;\\n]*\\b" + name + "\\b");
+        // Assignments, loop variables and the builtins that set a variable by name
+        Pattern binding = Pattern.compile("(?<![\\w$.{])" + name + "\\+?=|\\b(?:for|select)\\s+" + name + "\\b"
+                + "|\\b(?:read|unset|getopts|mapfile|readarray|-v)\\b[^;\\n]*\\b" + name + "\\b");
         return binding.matcher(source).results().count() == 1;
     }
 
