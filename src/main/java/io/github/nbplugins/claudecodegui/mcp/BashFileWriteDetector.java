@@ -116,6 +116,10 @@ public final class BashFileWriteDetector {
     /** Files the command itself creates from a here-document, which may not exist yet. */
     private final Map<Path, String> heredocFiles = new HashMap<>();
     private Path dir;
+    /** Previous directory, for {@code cd -}; {@code null} until the first {@code cd}. */
+    private Path oldDir;
+    /** Directories saved by {@code pushd}. */
+    private Deque<Path> dirStack = new ArrayDeque<>();
     /** Arguments of the current simple command that the shell expands as file masks. */
     private Set<String> masks = Set.of();
 
@@ -183,14 +187,16 @@ public final class BashFileWriteDetector {
     }
 
     /** What a child shell may change without affecting its parent. */
-    private record Scope(Path dir, Map<String, String> variables) {}
+    private record Scope(Path dir, Path oldDir, Deque<Path> dirStack, Map<String, String> variables) {}
 
     private Scope scope() {
-        return new Scope(dir, new HashMap<>(variables));
+        return new Scope(dir, oldDir, new ArrayDeque<>(dirStack), new HashMap<>(variables));
     }
 
     private void restore(Scope scope) {
         dir = scope.dir();
+        oldDir = scope.oldDir();
+        dirStack = scope.dirStack();
         variables.clear();
         variables.putAll(scope.variables());
     }
@@ -251,9 +257,8 @@ public final class BashFileWriteDetector {
         String name = words.get(0).substring(words.get(0).lastIndexOf('/') + 1);
         List<String> args = words.subList(1, words.size());
 
-        if (name.equals("cd")) {
-            Path target = args.isEmpty() ? null : resolve(args.get(0));
-            if (target != null) dir = target;
+        if (name.equals("cd") || name.equals("pushd") || name.equals("popd")) {
+            changeDirectory(name, args);
             return Result.PASS;
         }
         if (name.equals("xargs")) {
@@ -293,6 +298,27 @@ public final class BashFileWriteDetector {
         if (PYTHON.matcher(name).matches()) return interpreter(false, args, command, bulk);
         if (name.equals("node") || name.equals("nodejs")) return interpreter(true, args, command, bulk);
         return Result.PASS;
+    }
+
+    private void changeDirectory(String name, List<String> args) {
+        int i = 0;
+        while (i < args.size() && args.get(i).matches("-[LPen@]+|--")) i++;
+        String argument = i < args.size() ? args.get(i) : null;
+        Path target;
+        if (name.equals("popd")) {
+            target = dirStack.poll();
+        } else if (argument == null) {
+            // A bare pushd swaps the two top directories
+            target = name.equals("cd") ? resolve(variables.get("HOME")) : dirStack.poll();
+        } else if (argument.equals("-")) {
+            target = oldDir;
+        } else {
+            target = resolve(argument);
+        }
+        if (target == null) return;
+        if (name.equals("pushd")) dirStack.push(dir);
+        oldDir = dir;
+        dir = target;
     }
 
     /** {@code sed -i} and {@code perl -i}. */
@@ -365,16 +391,45 @@ public final class BashFileWriteDetector {
                 stdin = true;
                 break;
             }
+            if (arg.equals("--")) {
+                file = i + 1 < args.size() ? args.get(i + 1) : null;
+                break;
+            }
             if (!arg.startsWith("-")) {
                 file = arg;
                 break;
             }
-            if (js ? arg.matches("-e|-p|-pe|--eval|--print") : arg.matches("-[A-Za-z]*c")) {
-                code = i + 1 < args.size() ? args.get(i + 1) : "";
-                break;
+            if (arg.equals("--version") || arg.equals("--help")) return Result.PASS;
+            if (js) {
+                if (arg.equals("-h") || arg.equals("-v")) return Result.PASS;
+                if (arg.startsWith("--eval=") || arg.startsWith("--print=")) {
+                    code = arg.substring(arg.indexOf('=') + 1);
+                    break;
+                }
+                if (arg.matches("-e|-p|-pe|--eval|--print")) {
+                    code = i + 1 < args.size() ? args.get(i + 1) : "";
+                    break;
+                }
+                if (arg.matches("-r|-C|--require|--import|--loader|--experimental-loader|--conditions")) i++;
+            } else if (arg.equals("--check-hash-based-pycs")) {
+                i++;
+            } else if (!arg.startsWith("--")) {
+                // Single-letter options may be grouped, with the value of the last one attached
+                for (int k = 1; k < arg.length(); k++) {
+                    char flag = arg.charAt(k);
+                    String attached = arg.substring(k + 1);
+                    if (flag == 'c') {
+                        code = !attached.isEmpty() ? attached : i + 1 < args.size() ? args.get(i + 1) : "";
+                        break;
+                    }
+                    if ("mVh?".indexOf(flag) >= 0) return Result.PASS;
+                    if (flag == 'W' || flag == 'X') {
+                        if (attached.isEmpty()) i++;
+                        break;
+                    }
+                }
+                if (code != null) break;
             }
-            if (!js && arg.equals("-m") || arg.matches("--version|--help|-V|-h|-v")) return Result.PASS;
-            if (!js && (arg.equals("-W") || arg.equals("-X"))) i++;
         }
         if (code == null && file == null) {
             if (command.heredoc != null) {
@@ -502,9 +557,8 @@ public final class BashFileWriteDetector {
                 }
                 value.append(text);
             } else if (term.matches("[A-Za-z_]\\w*")) {
-                Matcher assigned = Pattern.compile("(?m)(?:^|;)[ \\t]*(?:(?:const|let|var)[ \\t]+)?" + term + "[ \\t]*=[ \\t]*([^=;\\n]+)")
-                        .matcher(code);
-                String inner = assigned.find() ? literalValue(assigned.group(1), code, depth + 1) : null;
+                String assigned = onlyAssignment(term, code);
+                String inner = assigned == null ? null : literalValue(assigned, code, depth + 1);
                 if (inner == null) return null;
                 value.append(inner);
             } else {
@@ -512,6 +566,27 @@ public final class BashFileWriteDetector {
             }
         }
         return value.toString();
+    }
+
+    /**
+     * Returns the expression assigned to a script variable, or {@code null} if
+     * the variable is bound more than once or in another way, because its value
+     * at the write is then unknown.
+     */
+    private static String onlyAssignment(String name, String code) {
+        String word = "(?<![\\w.])" + name + "(?!\\w)";
+        String rebinding = "\\bfor\\b[^\\n:;]*?" + word + "[^\\n:;]*?\\b(?:in|of)\\b"
+                + "|\\bas[ \\t]+" + word
+                + "|" + word + "[ \\t]*(?:\\*\\*|//|>>|<<|[-+*/%|&^@:])="
+                + "|(?m:^|;)[ \\t]*[\\[(]?(?:[\\w.]+[ \\t]*,[ \\t]*)*" + name + "[ \\t]*,[\\w., \\t\\])]*=(?!=)"
+                + "|\\b(?:def|function|lambda)\\b[^\\n):{]*" + word
+                + "|" + word + "\\s*=>|\\([^()]*" + word + "[^()]*\\)\\s*=>";
+        if (Pattern.compile(rebinding).matcher(code).find()) return null;
+        if (Pattern.compile(word + "[ \\t]*=(?![=>])").matcher(code).results().count() != 1) return null;
+        Matcher assigned = Pattern.compile(
+                "(?m)(?:^|;)[ \\t]*(?:(?:const|let|var)[ \\t]+)?" + name + "[ \\t]*=[ \\t]*([^=;\\n]+)")
+                .matcher(code);
+        return assigned.find() ? assigned.group(1) : null;
     }
 
     // --- helpers -----------------------------------------------------------
@@ -525,7 +600,9 @@ public final class BashFileWriteDetector {
                 ? variables.get("HOME") + word.substring(1) : word;
         return VARIABLE.matcher(text).replaceAll(match -> {
             String name = match.group(1) != null ? match.group(1) : match.group(2);
-            String value = name.equals("PWD") ? dir.toString() : variables.get(name);
+            String value = name.equals("PWD") ? dir.toString()
+                    : name.equals("OLDPWD") ? (oldDir == null ? null : oldDir.toString())
+                    : variables.get(name);
             return Matcher.quoteReplacement(value != null ? value : match.group());
         });
     }

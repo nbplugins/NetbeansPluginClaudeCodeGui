@@ -196,4 +196,42 @@ class BashFileWriteDetectorTest {
         assertEquals(Verdict.PASS, classify(command, false).verdict(), command);
         assertEquals(Verdict.REJECT, classify(command, true).verdict(), command);
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "node --eval=\"require('fs').writeFileSync('file.txt','x')\"",
+        "node --print=\"require('fs').writeFileSync('file.txt','x')\"",
+        "node -r dotenv/config -e \"require('fs').writeFileSync('file.txt','x')\"",
+        "python3 -c\"open('file.txt','w').write('x')\"",
+        "python3 -Bc \"open('file.txt','w').write('x')\"",
+        "python3 -v -c \"open('file.txt','w').write('x')\"",
+        "python3 -W ignore -Xutf8 -c \"open('file.txt','w').write('x')\"",
+        "python3 -c \"p='$OUT/s.txt'; p='file.txt'; open(p,'w').write('x')\"",
+        "python3 - <<'E'\np='$OUT/s.txt'\nif 1: p='file.txt'\nopen(p,'w').write('x')\nE",
+        "python3 - <<'E'\np='$OUT/s.txt'\nfor p in ['file.txt']:\n    open(p,'w').write('x')\nE",
+        "python3 - <<'E'\np='$OUT/s.txt'\np, q = 'file.txt', 1\nopen(p,'w').write('x')\nE",
+        "node -e \"let p='$OUT/s'; p='file.txt'; require('fs').writeFileSync(p,'x')\"",
+        "node -e \"let p='$OUT/s'; ['file.txt'].forEach(p => require('fs').writeFileSync(p,'x'))\"",
+        "cd $OUT; cd -; sed -i 's/a/b/' file.txt",
+        "cd $OUT; cd \"$OLDPWD\"; sed -i s/a/b/ file.txt",
+        "pushd $OUT; popd; sed -i s/a/b/ file.txt",
+        "cd -P $PRJ; sed -i s/a/b/ file.txt",
+    })
+    void rejectsEditsHiddenByOptionsOrReassignment(String command) {
+        assertEquals(Verdict.REJECT, classify(command, true).verdict(), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "node --version",
+        "python3 -V",
+        "python3 -m http.server",
+        "cd $OUT; cd /; cd -; sed -i s/a/b/ file.txt",
+        "pushd $OUT; sed -i s/a/b/ file.txt; popd",
+        "cd; sed -i s/a/b/ file.txt",
+        "python3 -c\"print(open('a.txt').read())\"",
+    })
+    void passesCommandsThatDoNotEditTheProject(String command) {
+        assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
+    }
 }
