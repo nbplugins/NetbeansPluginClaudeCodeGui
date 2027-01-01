@@ -349,4 +349,29 @@ class BashFileWriteDetectorTest {
     void passesTextThatOnlyLooksLikeAWrite(String command) {
         assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "F=file.txt; if false; then F=$OUT/report; fi; printf x > \"$F\"",
+        "F=file.txt; false && F=$OUT/report; sed -i s/a/b/ \"$F\"",
+        "F=$OUT/report; if true; then F=file.txt; fi; printf x > \"$F\"",
+        "env -S 'sed -i' 's/a/b/' file.txt",
+        "env -S '-u FOO sed -i' s/a/b/ file.txt",
+        "bash -n -c 'true' > file.txt",
+        "bash +n -c \"sed -i s/a/b/ file.txt\"",
+    })
+    void rejectsEditsAfterConditionalAssignmentsAndSplitStrings(String command) {
+        assertEquals(Verdict.REJECT, classify(command, true).verdict(), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "bash -n -c \"sed -i 's/a/b/' file.txt\"",
+        "bash -o noexec -c \"sed -i s/a/b/ file.txt\"",
+        "sh -n <<'E'\nsed -i s/a/b/ file.txt\nE",
+        "F=file.txt; F=$OUT/report; printf x > \"$F\"",
+    })
+    void passesSyntaxChecksAndCertainAssignments(String command) {
+        assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
+    }
 }

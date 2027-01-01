@@ -248,7 +248,7 @@ public final class BashFileWriteDetector {
         while (!words.isEmpty()) {
             Matcher assignment = ASSIGNMENT.matcher(words.get(0));
             if (assignment.matches()) {
-                variables.put(assignment.group(1), assignment.group(2));
+                assign(assignment.group(1), assignment.group(2));
                 words.remove(0);
             } else if (PREFIXES.contains(words.get(0))) {
                 String wrapper = words.remove(0);
@@ -264,7 +264,9 @@ public final class BashFileWriteDetector {
                     }
                     if (value == null) continue;
                     if (wrapper.equals("env") && (option.equals("-S") || option.equals("--split-string"))) {
-                        return subshell(value, depth, bulk);
+                        // The split words precede the remaining arguments
+                        words.addAll(0, split(value));
+                        continue;
                     }
                     if (option.equals("--chdir") || (wrapper.equals("env") && option.equals("-C"))
                             || (wrapper.equals("sudo") && option.equals("-D"))) {
@@ -371,6 +373,24 @@ public final class BashFileWriteDetector {
         return false;
     }
 
+    /**
+     * Records an assignment. One that may be skipped does not replace a value
+     * pointing into the project with one pointing outside it.
+     */
+    private void assign(String name, String value) {
+        String old = variables.get(name);
+        if (conditional && old != null && isProjectFile(old) && !isProjectFile(value)) return;
+        variables.put(name, value);
+    }
+
+    /** Splits a string into words as {@code env -S} does. */
+    private static List<String> split(String value) {
+        return new ShellParser(value).parse().stream()
+                .flatMap(command -> command.words.stream())
+                .map(word -> word.replace(ShellParser.LITERAL_DOLLAR, '$'))
+                .toList();
+    }
+
     private void changeDirectory(String name, List<String> args) {
         int i = 0;
         while (i < args.size() && args.get(i).matches("-[LPen@]+|--")) i++;
@@ -445,21 +465,29 @@ public final class BashFileWriteDetector {
 
     private Result nestedShell(List<String> args, ShellParser.Command command, int depth, boolean bulk) {
         boolean commandString = false;
+        boolean noExecute = false;
         for (int i = 0; i < args.size(); i++) {
             String arg = args.get(i);
             if (arg.equals("--rcfile") || arg.equals("--init-file")) {
                 i++;
             } else if (arg.matches("[-+][A-Za-z]+")) {
                 commandString |= arg.startsWith("-") && arg.indexOf('c') > 0;
+                if (arg.indexOf('n') > 0) noExecute = arg.startsWith("-");
                 // -o and -O take the name of an option
-                if (arg.endsWith("o") || arg.endsWith("O")) i++;
+                if (arg.endsWith("o") || arg.endsWith("O")) {
+                    i++;
+                    if (arg.endsWith("o") && i < args.size() && args.get(i).equals("noexec")) {
+                        noExecute = arg.startsWith("-");
+                    }
+                }
             } else if (!arg.startsWith("-")) {
+                if (noExecute) return Result.PASS; // only a syntax check
                 if (commandString) return subshell(arg, depth, bulk);
                 String script = scriptOutsideProject(arg);
                 return script == null ? Result.PASS : subshell(script, depth, bulk);
             }
         }
-        return command.heredoc == null ? Result.PASS : subshell(command.heredoc, depth, bulk);
+        return command.heredoc == null || noExecute ? Result.PASS : subshell(command.heredoc, depth, bulk);
     }
 
     private Result interpreter(boolean js, List<String> args, ShellParser.Command command, boolean bulk) {
