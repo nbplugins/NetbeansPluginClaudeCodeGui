@@ -94,7 +94,7 @@ class ClaudeStateFileTest {
 
     @Test
     void missingFileWithBackupsIsNotCreated() throws IOException {
-        for (String backups : new String[] {"backups", ".claude/backups"}) {
+        for (String backups : new String[] {".", "backups", ".claude/backups"}) {
             Path home = dir.resolve(backups.replace("/", "-"));
             Files.createDirectories(home.resolve(backups));
             Files.writeString(home.resolve(backups).resolve(".claude.json.backup.1"), "{}");
@@ -115,6 +115,17 @@ class ClaudeStateFileTest {
 
         assertEquals("{\"a\":1}", Files.readString(file));
         assertTrue(Files.isDirectory(lock), "someone else's lock stays");
+    }
+
+    @Test
+    void lockDoesNotMatterWhenThereIsNothingToWrite() throws IOException {
+        String content = "{\"diffSidebarOpen\": true}";
+        Path file = Files.writeString(dir.resolve(".claude.json"), content);
+        Files.createDirectory(dir.resolve(".claude.json.lock"));
+
+        assertDoesNotThrow(() -> ClaudeStateFile.hideDiffPanel(file));
+
+        assertEquals(content, Files.readString(file));
     }
 
     @Test

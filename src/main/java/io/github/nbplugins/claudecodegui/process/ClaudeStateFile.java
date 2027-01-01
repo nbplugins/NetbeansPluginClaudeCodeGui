@@ -63,6 +63,9 @@ final class ClaudeStateFile {
         if (Files.isSymbolicLink(file) && !Files.exists(file)) {
             throw new IOException("it is a link to a missing file");
         }
+        if (contentWithKey(file) == null) {
+            return;
+        }
         Path dir = file.toAbsolutePath().getParent();
         Files.createDirectories(dir);
         // The lock Claude Code holds while it saves the file
@@ -73,26 +76,31 @@ final class ClaudeStateFile {
             throw new IOException("it is locked by a running claude", e);
         }
         try {
-            addKey(file);
+            // Read again: it may have been saved before the lock was taken
+            String updated = contentWithKey(file);
+            if (updated != null) {
+                replace(Files.exists(file) ? file.toRealPath() : file, updated);
+            }
         } finally {
-            Files.delete(lock);
+            Files.deleteIfExists(lock);
         }
     }
 
-    private static void addKey(Path file) throws IOException {
+    /** The content to write, or {@code null} if the file is to stay as it is. */
+    private static String contentWithKey(Path file) throws IOException {
         boolean exists = Files.exists(file);
         if (!exists && hasBackups(file.toAbsolutePath().getParent())) {
-            return;
+            return null;
         }
         String content = exists ? Files.readString(file, StandardCharsets.UTF_8) : "{}";
         String bom = content.startsWith("\uFEFF") ? "\uFEFF" : "";
         String json = content.substring(bom.length());
         if (json.isBlank()) {
-            return;
+            return null;
         }
         var root = ClaudeProcess.parseSettings(json);
         if (root.has(DIFF_PANEL_KEY)) {
-            return;
+            return null;
         }
 
         String member = "\"" + DIFF_PANEL_KEY + "\": false";
@@ -109,12 +117,12 @@ final class ClaudeStateFile {
             String space = json.substring(open, next);
             updated = json.substring(0, open) + space + member + "," + json.substring(open);
         }
-        replace(exists ? file.toRealPath() : file, bom + updated);
+        return bom + updated;
     }
 
-    /** Backups are in {@code backups/} of the config directory. */
+    /** Backups are beside the file or in {@code backups/} of the config directory. */
     private static boolean hasBackups(Path dir) throws IOException {
-        for (Path backups : new Path[] {dir.resolve("backups"), dir.resolve(".claude/backups")}) {
+        for (Path backups : new Path[] {dir, dir.resolve("backups"), dir.resolve(".claude/backups")}) {
             if (Files.isDirectory(backups)) {
                 try (DirectoryStream<Path> found =
                         Files.newDirectoryStream(backups, ".claude.json.backup*")) {
