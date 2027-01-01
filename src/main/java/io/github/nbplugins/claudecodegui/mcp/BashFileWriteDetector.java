@@ -10,6 +10,7 @@ import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -68,6 +69,8 @@ public final class BashFileWriteDetector {
             "stdbuf", Set.of("-i", "-o", "-e", "--input", "--output", "--error"),
             "time", Set.of("-o", "--output", "-f", "--format"),
             "exec", Set.of("-a"));
+    private static final Set<String> TEST_KEYWORDS = Set.of("if", "elif", "then", "else", "do", "!", "{", "time");
+    private static final Set<String> DECLARATIONS = Set.of("export", "declare", "typeset", "local", "readonly");
     /** Commands after which {@code && cd} is taken to happen. */
     private static final Set<String> SETUP_COMMANDS = Set.of("cd", "pushd", "mkdir", "rm", "export", "set");
     private static final Pattern ASSIGNMENT = Pattern.compile("([A-Za-z_]\\w*)=(.*)", Pattern.DOTALL);
@@ -211,7 +214,9 @@ public final class BashFileWriteDetector {
                 loops = Math.max(0, loops - 1);
                 continue;
             }
+            Scope parent = command.inPipeline ? scope() : null;
             result = result.worst(simple(command, depth, bulk || loops > 0));
+            if (parent != null) restore(parent);
         }
         return result;
     }
@@ -240,18 +245,21 @@ public final class BashFileWriteDetector {
     }
 
     private Result simple(ShellParser.Command command, int depth, boolean bulk) {
-        if (!command.words.isEmpty() && command.words.get(0).equals("[[")) return Result.PASS;
+        // Inside [[ ]] the characters < and > compare strings
+        String test = command.words.stream().filter(word -> !TEST_KEYWORDS.contains(word)).findFirst().orElse("");
+        if (test.equals("[[")) return Result.PASS;
 
         List<String> words = new ArrayList<>();
         for (String word : command.words) words.add(expand(word));
         Path wrapperDir = null;
+        Map<String, String> prefixed = new LinkedHashMap<>();
         while (!words.isEmpty()) {
             Matcher assignment = ASSIGNMENT.matcher(words.get(0));
             if (assignment.matches()) {
-                assign(assignment.group(1), assignment.group(2));
+                prefixed.put(assignment.group(1), assignment.group(2));
                 words.remove(0);
-            } else if (PREFIXES.contains(words.get(0))) {
-                String wrapper = words.remove(0);
+            } else if (PREFIXES.contains(baseName(words.get(0)))) {
+                String wrapper = baseName(words.remove(0));
                 Set<String> valued = WRAPPER_VALUES.getOrDefault(wrapper, Set.of());
                 while (!words.isEmpty() && words.get(0).startsWith("-")) {
                     String option = words.remove(0);
@@ -303,19 +311,43 @@ public final class BashFileWriteDetector {
                 if (file != null) heredocFiles.put(file, command.heredoc);
             }
         }
-        if (words.isEmpty()) return result;
-        if (wrapperDir == null) return result.worst(program(words, command, depth, bulk));
-        Scope parent = scope();
-        dir = wrapperDir;
+        if (words.isEmpty()) {
+            prefixed.forEach(this::assign); // assignments without a command persist
+            return result;
+        }
+        // Assignments before a command, and its directory, apply to that command only
+        Map<String, String> before = new HashMap<>(variables);
+        variables.putAll(prefixed);
+        Scope parent = wrapperDir == null ? null : scope();
+        if (wrapperDir != null) dir = wrapperDir;
         result = result.worst(program(words, command, depth, bulk));
-        restore(parent);
+        if (parent != null) restore(parent);
+        prefixed.keySet().forEach(name -> {
+            if (before.containsKey(name)) variables.put(name, before.get(name));
+            else variables.remove(name);
+        });
         return result;
     }
 
+    private static String baseName(String word) {
+        return word.substring(word.lastIndexOf('/') + 1);
+    }
+
     private Result program(List<String> words, ShellParser.Command command, int depth, boolean bulk) {
-        String name = words.get(0).substring(words.get(0).lastIndexOf('/') + 1);
+        String name = baseName(words.get(0));
         List<String> args = words.subList(1, words.size());
 
+        if (DECLARATIONS.contains(name)) {
+            for (String arg : args) {
+                Matcher assignment = ASSIGNMENT.matcher(arg);
+                if (assignment.matches()) assign(assignment.group(1), assignment.group(2));
+            }
+            return Result.PASS;
+        }
+        if (name.equals("unset") || name.equals("read")) {
+            args.forEach(variables::remove); // the value is no longer known
+            return Result.PASS;
+        }
         if (name.equals("cd") || name.equals("pushd") || name.equals("popd")) {
             changeDirectory(name, args);
             return Result.PASS;
@@ -466,12 +498,14 @@ public final class BashFileWriteDetector {
     private Result nestedShell(List<String> args, ShellParser.Command command, int depth, boolean bulk) {
         boolean commandString = false;
         boolean noExecute = false;
+        boolean standardInput = false;
         for (int i = 0; i < args.size(); i++) {
             String arg = args.get(i);
             if (arg.equals("--rcfile") || arg.equals("--init-file")) {
                 i++;
             } else if (arg.matches("[-+][A-Za-z]+")) {
                 commandString |= arg.startsWith("-") && arg.indexOf('c') > 0;
+                standardInput |= arg.startsWith("-") && arg.indexOf('s') > 0;
                 if (arg.indexOf('n') > 0) noExecute = arg.startsWith("-");
                 // -o and -O take the name of an option
                 if (arg.endsWith("o") || arg.endsWith("O")) {
@@ -483,6 +517,7 @@ public final class BashFileWriteDetector {
             } else if (!arg.startsWith("-")) {
                 if (noExecute) return Result.PASS; // only a syntax check
                 if (commandString) return subshell(arg, depth, bulk);
+                if (standardInput) break; // the operands are positional parameters
                 String script = scriptOutsideProject(arg);
                 return script == null ? Result.PASS : subshell(script, depth, bulk);
             }
@@ -510,7 +545,8 @@ public final class BashFileWriteDetector {
             }
             if (arg.equals("--version") || arg.equals("--help")) return Result.PASS;
             if (js) {
-                if (arg.equals("-h") || arg.equals("-v")) return Result.PASS;
+                // -c and --check only check the syntax
+                if (arg.matches("-h|-v|-c|--check")) return Result.PASS;
                 if (arg.startsWith("--eval=") || arg.startsWith("--print=")) {
                     code = arg.substring(arg.indexOf('=') + 1);
                     break;

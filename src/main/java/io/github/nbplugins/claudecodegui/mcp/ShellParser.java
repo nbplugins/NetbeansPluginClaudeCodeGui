@@ -1,6 +1,8 @@
 package io.github.nbplugins.claudecodegui.mcp;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -35,6 +37,8 @@ final class ShellParser {
         int subshell;
         /** {@code &&} or {@code ||} if the command runs depending on the previous one. */
         String joinedBy;
+        /** Whether the command is part of a pipeline, so it runs in a child shell. */
+        boolean inPipeline;
 
         private boolean isEmpty() {
             return words.isEmpty() && outputs.isEmpty() && heredoc == null && input == null;
@@ -53,6 +57,9 @@ final class ShellParser {
     private boolean wordQuoted;
     private boolean wordExpandable;
     private int openSubshells;
+    /** Index of the first command of the current {@code &&}/{@code ||} list, per subshell level. */
+    private final Deque<Integer> outerListStarts = new ArrayDeque<>();
+    private int listStart;
     private Command current = new Command();
     private Next next = Next.WORD;
     private boolean stripTabs;
@@ -93,6 +100,8 @@ final class ShellParser {
                 pos++;
             } else if (c == '\n') {
                 endCommand(false);
+                // A line ending in an operator continues the list
+                if (current.joinedBy == null && !current.piped) listStart = commands.size();
                 pos++;
                 readHeredocs();
             } else if (c == '>' || c == '<' || (c == '&' && source.startsWith("&>", pos))) {
@@ -102,7 +111,19 @@ final class ShellParser {
                 pos = end < 0 ? length : end + 2;
             } else if (c == ';' || c == '|' || c == '&' || c == '(' || c == ')') {
                 boolean pipe = c == '|' && !source.startsWith("||", pos);
+                boolean background = c == '&' && !source.startsWith("&&", pos)
+                        && (pos == 0 || source.charAt(pos - 1) != '|');
                 endCommand(pipe);
+                if (pipe && !commands.isEmpty()) {
+                    commands.get(commands.size() - 1).inPipeline = true;
+                    current.inPipeline = true;
+                }
+                if (background) {
+                    // The whole list before "&" runs in a child shell
+                    commands.add(listStart, marker(1));
+                    commands.add(marker(-1));
+                }
+                if (background || c == ';') listStart = commands.size();
                 if (source.startsWith("||", pos) || source.startsWith("&&", pos)) {
                     current.joinedBy = source.substring(pos, pos + 2);
                 }
@@ -110,10 +131,13 @@ final class ShellParser {
                 // The ")" of a case pattern has no matching "("
                 if (c == '(') {
                     openSubshells++;
-                    mark(1);
+                    commands.add(marker(1));
+                    outerListStarts.push(listStart);
+                    listStart = commands.size();
                 } else if (c == ')' && openSubshells > 0) {
                     openSubshells--;
-                    mark(-1);
+                    commands.add(marker(-1));
+                    listStart = outerListStarts.pop();
                 }
             } else {
                 wordExpandable |= c == '*' || c == '?' || c == '[' || c == '$';
@@ -125,10 +149,10 @@ final class ShellParser {
         return commands;
     }
 
-    private void mark(int subshell) {
+    private static Command marker(int subshell) {
         Command marker = new Command();
         marker.subshell = subshell;
-        commands.add(marker);
+        return marker;
     }
 
     private void append(char c) {
@@ -248,7 +272,10 @@ final class ShellParser {
             case OUTPUT -> current.outputs.add(new Redirect(text));
             case INPUT -> current.input = text;
             case HEREDOC -> heredocs.add(new PendingHeredoc(current, text, stripTabs, quoted));
-            case HERESTRING -> current.heredoc = text.replace(LITERAL_DOLLAR, '$');
+            case HERESTRING -> {
+                current.heredoc = text;
+                current.heredocExpands = true; // quoted dollars are already protected
+            }
             case IGNORED -> { }
         }
         next = Next.WORD;

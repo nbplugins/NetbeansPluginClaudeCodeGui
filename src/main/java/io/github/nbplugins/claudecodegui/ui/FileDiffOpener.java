@@ -9,7 +9,6 @@ import java.nio.file.Path;
 import java.io.Reader;
 import java.io.StringReader;
 import java.io.Writer;
-import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.logging.Level;
@@ -94,18 +93,8 @@ public final class FileDiffOpener {
             // hookCwd != null (hook case): match tab whose startup dir is an ancestor of hookCwd.
             //   Claude may have cd'd into a subdirectory; the tab was opened at the project root.
             // hookCwd == null (MCP case): match tab whose startup dir contains filePath.
-            final ClaudeSessionTab sessionTab = WindowManager.getDefault().getRegistry().getOpened().stream()
-                    .map(tc -> {
-                        if (!(tc instanceof ClaudeSessionTab s)) return null;
-                        File dir = s.getWorkingDirectory();
-                        if (dir == null) return null;
-                        String abs = dir.getAbsolutePath();
-                        return (hookCwd != null ? isFileUnderDirectory(hookCwd, abs)
-                                : isFileUnderDirectory(filePath, abs)) ? s : null;
-                    })
-                    .filter(Objects::nonNull)
-                    .findFirst()
-                    .orElse(null);
+            final String sessionPath = hookCwd != null ? hookCwd : filePath;
+            final ClaudeSessionTab sessionTab = CommandPermissionOpener.findSessionTab(sessionPath);
 
             // Determine if the file is outside the relevant project directory.
             // hookCwd != null (hook): use the session tab's startup dir as the project root
@@ -138,7 +127,7 @@ public final class FileDiffOpener {
             if (diffService == null) {
                 LOGGER.warning("Diff service not available; falling back to onClose for: " + tabName);
                 onClose.run();
-                activateSessionForFile(filePath);
+                activateSessionForFile(sessionPath);
                 return;
             }
 
@@ -152,14 +141,14 @@ public final class FileDiffOpener {
             } catch (IOException e) {
                 LOGGER.log(Level.WARNING, "Error creating diff view for: " + tabName, e);
                 onClose.run();
-                activateSessionForFile(filePath);
+                activateSessionForFile(sessionPath);
                 return;
             }
 
             if (diffView == null) {
                 LOGGER.warning("createDiff returned null; falling back to onClose for: " + tabName);
                 onClose.run();
-                activateSessionForFile(filePath);
+                activateSessionForFile(sessionPath);
                 return;
             }
 
@@ -179,26 +168,26 @@ public final class FileDiffOpener {
                     decided.set(true);
                     onAccept.run();
                     closeDiffRef[0].run();
-                    activateSessionForFile(filePath);
+                    activateSessionForFile(sessionPath);
                 },
                 reason -> {
                     decided.set(true);
                     onDecline.accept(reason);
                     closeDiffRef[0].run();
-                    activateSessionForFile(filePath);
+                    activateSessionForFile(sessionPath);
                 },
                 sessionTab == null ? null : () -> {
                     sessionTab.setEditMode(EditMode.ACCEPT_EDITS);
                     decided.set(true);
                     onAccept.run();
                     closeDiffRef[0].run();
-                    activateSessionForFile(filePath);
+                    activateSessionForFile(sessionPath);
                 },
                 sessionTab == null ? null : () -> {
                     decided.set(true);
                     onCancel.run();
                     closeDiffRef[0].run();
-                    activateSessionForFile(filePath);
+                    activateSessionForFile(sessionPath);
                 },
                 workingDir
             );
@@ -336,12 +325,12 @@ public final class FileDiffOpener {
                 boolean shown = sessionTab.showEmbeddedDiff(
                         outsideProject, outsideWarning,
                         toolbar, wrapperPanel, permPanel,
-                        () -> { removeAwtListener[0].run(); if (!decided.get()) { onClose.run(); activateSessionForFile(filePath); } });
+                        () -> { removeAwtListener[0].run(); if (!decided.get()) { onClose.run(); activateSessionForFile(sessionPath); } });
                 if (shown) return;
             }
 
             // --- TOPLEVEL branch ---
-            TopComponent diffTC = new DiffTopComponent(removeAwtListener, decided, onClose, filePath);
+            TopComponent diffTC = new DiffTopComponent(removeAwtListener, decided, onClose, sessionPath);
             closeDiffRef[0] = diffTC::close;
             diffTC.setDisplayName(tabName);
             diffTC.setLayout(new java.awt.BorderLayout());

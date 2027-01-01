@@ -558,7 +558,8 @@ public class NetBeansMCPHandler {
             String tabName = resolveUniqueHookTabName("Diff: " + new File(filePath).getName());
             CompletableFuture<String> future = DiffTabTracker.registerHookFuture(tabName);
 
-            FileDiffOpener.open(filePath, before, after, tabName, cwd,
+            // The originating session: the edited file may lie in another session's directory
+            FileDiffOpener.open(filePath, before, after, tabName, sessionRoot,
             () -> {
                 DiffTabTracker.resolveHook(tabName, hookAllowJson());
                 openPlanPreviewIfNeeded(toolInput, filePath);
@@ -566,7 +567,7 @@ public class NetBeansMCPHandler {
             reason -> DiffTabTracker.resolveHook(tabName, hookDenyJson(reason)),
             () -> {
                 DiffTabTracker.resolveHook(tabName, hookDenyJson(""));
-                FileDiffOpener.cancelCurrentPromptForFile(filePath);
+                FileDiffOpener.cancelCurrentPromptForFile(sessionRoot != null ? sessionRoot : filePath);
             },
             () -> DiffTabTracker.resolveHook(tabName, hookAskJson())
         );

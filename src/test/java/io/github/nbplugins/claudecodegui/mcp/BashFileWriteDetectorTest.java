@@ -374,4 +374,37 @@ class BashFileWriteDetectorTest {
     void passesSyntaxChecksAndCertainAssignments(String command) {
         assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "S=\"open('file.txt','w').write('x')\"; python3 <<< \"$S\"",
+        "F=file.txt; F=$OUT/report true; printf x > \"$F\"",
+        "F=$OUT/report; export F=file.txt; printf x > \"$F\"",
+        "F=$OUT/report; declare -x F=file.txt; printf x > \"$F\"",
+        "cd $OUT && true & wait; printf x > file.txt",
+        "true; cd $OUT &\nprintf x > file.txt",
+        "cd $OUT | true; printf x > file.txt",
+        "true | cd $OUT; printf x > file.txt",
+        "bash -s -- arg <<'E'\nprintf x > file.txt\nE",
+        "/usr/bin/env python3 -c \"open('file.txt','w').write('x')\"",
+        "/usr/bin/timeout 5 sed -i s/a/b/ file.txt",
+        "node --check a.js > file.txt",
+    })
+    void rejectsEditsAcrossEnvironmentsAndStdin(String command) {
+        assertEquals(Verdict.REJECT, classify(command, true).verdict(), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "node --check <<'E'\nrequire('fs').writeFileSync('file.txt','x')\nE",
+        "node -c <<'E'\nrequire('fs').writeFileSync('file.txt','x')\nE",
+        "if [[ a > b ]]; then :; fi",
+        "! [[ a > b ]]",
+        "cd $OUT; true & wait; printf x > file.txt",
+        "cd $OUT 2>&1 && sed -i s/a/b/ file.txt",
+        "python3 <<< 'print(\"$HOME\")'",
+    })
+    void passesChecksAndComparisons(String command) {
+        assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
+    }
 }
