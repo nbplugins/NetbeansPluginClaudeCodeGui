@@ -243,8 +243,9 @@ public final class BashFileWriteDetector {
         for (ShellParser.Redirect redirect : command.outputs) {
             String target = expand(redirect.target());
             result = result.worst(redirected(target, bulk));
-            if (command.heredoc != null && location(target, dirKnown) != Location.UNKNOWN) {
+            if (location(target, dirKnown) != Location.UNKNOWN) {
                 Path file = resolve(target);
+                // Without a here-document the new contents cannot be known
                 if (file != null) heredocFiles.put(file, command.heredoc);
             }
         }
@@ -294,13 +295,13 @@ public final class BashFileWriteDetector {
     private Result wrapped(String wrapper, List<String> words, ShellParser.Command command, int depth,
                            boolean bulk) {
         if (wrapper.equals("command") && words.get(0).matches("-[vV]")) return Result.PASS;
-        for (int i = 0; i < words.size(); i++) {
-            // env -S takes a whole command line
+        for (int i = 0; i + 1 < words.size(); i++) {
+            // env -S splits its operand; the remaining arguments stay as they are
             if (words.get(i).equals("-S") || words.get(i).equals("--split-string")) {
                 List<String> split = new ArrayList<>();
-                new ShellParser(String.join(" ", words.subList(i + 1, words.size()))).parse()
-                        .forEach(part -> part.words.forEach(
-                                word -> split.add(word.replace(ShellParser.LITERAL_DOLLAR, '$'))));
+                new ShellParser(words.get(i + 1)).parse().forEach(part -> part.words.forEach(
+                        word -> split.add(word.replace(ShellParser.LITERAL_DOLLAR, '$'))));
+                split.addAll(words.subList(i + 2, words.size()));
                 return embedded(split, command, false, depth, bulk);
             }
         }
@@ -457,6 +458,11 @@ public final class BashFileWriteDetector {
             String script = scriptOutsideProject(operand);
             // With -c an operand is shell source, whatever it looks like
             if (script == null && (commandString || operand.contains(" "))) script = operand;
+            // The first operand names the script; one outside the project must be readable
+            if (script == null && !standardInput && operand.equals(operands.get(0))
+                    && (operand.contains("$") || location(operand, dirKnown) == Location.OUTSIDE)) {
+                result = result.worst(new Result(Verdict.ASK, source));
+            }
             if (script != null) result = result.worst(nested(script, dirKnown, depth, bulk));
         }
         // With -s, or without -c and a script operand, the commands come from standard input
@@ -580,8 +586,7 @@ public final class BashFileWriteDetector {
     private String scriptOutsideProject(String file) {
         Path path = resolve(file);
         if (path == null || path.startsWith(root)) return null;
-        String created = heredocFiles.get(path);
-        if (created != null) return created;
+        if (heredocFiles.containsKey(path)) return heredocFiles.get(path);
         try {
             return Files.isRegularFile(path) && Files.size(path) <= MAX_SCRIPT_BYTES
                     ? Files.readString(path) : null;
@@ -732,7 +737,7 @@ public final class BashFileWriteDetector {
                 end = end < 0 ? length : end + 2;
                 Arrays.fill(bare, i, end, ' ');
             } else if (c == '\'' || c == '"' || (js && c == '`')
-                    || (js && c == '/' && "(,=:[!&|?{};".indexOf(previous) >= 0)) {
+                    || (js && c == '/' && "(,=:[!&|?{};>+-*%<~^".indexOf(previous) >= 0)) {
                 String quote = !js && code.startsWith(String.valueOf(c).repeat(3), i)
                         ? String.valueOf(c).repeat(3) : String.valueOf(c);
                 boolean interpolated = c == '`'

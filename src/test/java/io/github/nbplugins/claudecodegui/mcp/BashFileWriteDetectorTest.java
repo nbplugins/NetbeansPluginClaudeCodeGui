@@ -513,4 +513,26 @@ class BashFileWriteDetectorTest {
         assertEquals(Verdict.ASK, verdict("perl -c -pi -e 'BEGIN { unlink q(x) }' file.txt"));
         assertEquals(Verdict.REJECT, verdict("perl -pi -e 's/c/d/' file.txt"));
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "node -e \"const fs=require('fs'); fs.writeFileSync('file.txt', fs.readFileSync('file.txt','utf8').split('\\n').filter(s => /['\\\"]/.test(s)).join('\\n'))\"",
+        "env -S 'python3 -u' -c \"open('file.txt','w').write('x')\"",
+        "printf '%s\\n' 'sed -i s/old/new/ file.txt' > $OUT/fix.sh && bash $OUT/fix.sh",
+        "echo 'sed -i s/a/b/ file.txt' > $OUT/old.sh; bash $OUT/old.sh",
+        "bash \"$UNKNOWN/fix.sh\"",
+    })
+    void stopsGeneratedAndMaskedEdits(String command) throws IOException {
+        Files.writeString(outside.resolve("old.sh"), "ls\n");
+        assertNotEquals(Verdict.PASS, classify(command, true).verdict(), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "bash scripts/build.sh $OUT/out",
+        "bash -x install.sh",
+    })
+    void passesProjectScriptsWithArguments(String command) {
+        assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
+    }
 }
