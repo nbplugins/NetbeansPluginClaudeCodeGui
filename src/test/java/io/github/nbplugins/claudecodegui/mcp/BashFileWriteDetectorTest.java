@@ -315,4 +315,38 @@ class BashFileWriteDetectorTest {
     void passesWhereTheDirectoryOrProgramIsClear(String command) {
         assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "f=$OUT/report; bash -c 'f=file.txt; printf x > \"$f\"'",
+        "bash -o pipefail -c \"sed -i 's/a/b/' file.txt\"",
+        "bash -eo pipefail -c \"sed -i s/a/b/ file.txt\"",
+        "bash -c -o pipefail \"sed -i s/a/b/ file.txt\"",
+        "printf '%s\\n' file.txt | xargs --max-args 1 sed -i 's/a/b/'",
+        "ls | xargs -0rn 1 sed -i s/a/b/",
+        "echo \"`sed -i 's/a/b/' file.txt`\"",
+        "echo $(( $(sed -i s/a/b/ file.txt) + 1 ))",
+        "cat <<E\n$(sed -i s/a/b/ file.txt)\nE",
+        "node -e \"const r = /'/; require('fs').writeFileSync('file.txt', 'x')\"",
+        "python3 - <<'E'\n# it's a comment\nopen('file.txt','w').write('x')\nE",
+        "python3 -c \"print(f'{open(1)}'); open('file.txt','w')\"",
+    })
+    void rejectsEditsBehindQuotingAndOptions(String command) {
+        assertEquals(Verdict.REJECT, classify(command, true).verdict(), command);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "echo $((3 > 2))",
+        "echo \"$((1 << 4))\"",
+        "n=$(( (a+1) * 2 )); echo $n",
+        "node -e \"console.log('writeFileSync')\"",
+        "node -e \"// fs.writeFileSync('file.txt')\\nconsole.log(1)\"",
+        "python3 -c \"print(\\\"open('file.txt', 'w')\\\")\"",
+        "python3 - <<'E'\n# open('file.txt','w') would overwrite\ns = '''\nimport subprocess\nPath('a').write_text('x')\n'''\nprint(s)\nE",
+        "echo '`sed -i s/a/b/ file.txt`'",
+    })
+    void passesTextThatOnlyLooksLikeAWrite(String command) {
+        assertEquals(Verdict.PASS, classify(command, true).verdict(), command);
+    }
 }

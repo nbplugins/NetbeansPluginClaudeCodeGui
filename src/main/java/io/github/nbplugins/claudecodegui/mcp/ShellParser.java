@@ -12,6 +12,9 @@ import java.util.Set;
  */
 final class ShellParser {
 
+    /** Stands in words for a {@code $} that quoting keeps the shell from expanding. */
+    static final char LITERAL_DOLLAR = '\u0001';
+
     /** An output redirection of standard output to a file. */
     record Redirect(String target) {}
 
@@ -65,14 +68,14 @@ final class ShellParser {
             char c = source.charAt(pos);
             if (c == '\\') {
                 if (pos + 1 < length && source.charAt(pos + 1) != '\n') {
-                    append(source.charAt(pos + 1));
+                    append(literal(source.charAt(pos + 1)));
                     wordQuoted = true;
                 }
                 pos += 2;
             } else if (c == '\'') {
                 int end = source.indexOf('\'', pos + 1);
                 if (end < 0) end = length;
-                word.append(source, pos + 1, end);
+                word.append(source.substring(pos + 1, end).replace('$', LITERAL_DOLLAR));
                 inWord = true;
                 wordQuoted = true;
                 pos = end + 1;
@@ -81,11 +84,7 @@ final class ShellParser {
             } else if (c == '$' && source.startsWith("$(", pos)) {
                 substitution();
             } else if (c == '`') {
-                int end = source.indexOf('`', pos + 1);
-                if (end < 0) end = length;
-                current.substitutions.add(source.substring(pos + 1, end));
-                append('$');
-                pos = end + 1;
+                backticks();
             } else if (c == '#' && !inWord) {
                 int end = source.indexOf('\n', pos);
                 pos = end < 0 ? length : end;
@@ -144,16 +143,36 @@ final class ShellParser {
         while (pos < source.length() && source.charAt(pos) != '"') {
             char c = source.charAt(pos);
             if (c == '\\' && pos + 1 < source.length() && "\"\\$`\n".indexOf(source.charAt(pos + 1)) >= 0) {
-                word.append(source.charAt(pos + 1));
+                word.append(literal(source.charAt(pos + 1)));
                 pos += 2;
             } else if (source.startsWith("$(", pos)) {
                 substitution();
+            } else if (c == '`') {
+                backticks();
             } else {
                 word.append(c);
                 pos++;
             }
         }
         pos++;
+    }
+
+    private static char literal(char c) {
+        return c == '$' ? LITERAL_DOLLAR : c;
+    }
+
+    private void backticks() {
+        int end = source.indexOf('`', pos + 1);
+        if (end < 0) end = source.length();
+        current.substitutions.add(source.substring(pos + 1, end));
+        append('$');
+        pos = end + 1;
+    }
+
+    /** Returns the substitutions the shell performs in a text it expands like a quoted string. */
+    private static List<String> substitutionsIn(String text) {
+        ShellParser parser = new ShellParser('"' + text.replace("\\\"", "").replace("\"", "") + '"');
+        return parser.parse().stream().flatMap(command -> command.substitutions.stream()).toList();
     }
 
     /** Consumes {@code $(...)}; the word keeps a bare {@code $} as an unknown value. */
@@ -173,7 +192,12 @@ final class ShellParser {
                 break;
             }
         }
-        current.substitutions.add(source.substring(pos + 2, Math.min(i, source.length())));
+        // $((...)) is arithmetic: it runs nothing but the substitutions inside it
+        if (source.startsWith("$((", pos) && i < source.length() && source.charAt(i - 1) == ')') {
+            current.substitutions.addAll(substitutionsIn(source.substring(pos + 3, i - 1)));
+        } else {
+            current.substitutions.add(source.substring(pos + 2, Math.min(i, source.length())));
+        }
         append('$');
         pos = i + 1;
     }
@@ -224,7 +248,7 @@ final class ShellParser {
             case OUTPUT -> current.outputs.add(new Redirect(text));
             case INPUT -> current.input = text;
             case HEREDOC -> heredocs.add(new PendingHeredoc(current, text, stripTabs, quoted));
-            case HERESTRING -> current.heredoc = text;
+            case HERESTRING -> current.heredoc = text.replace(LITERAL_DOLLAR, '$');
             case IGNORED -> { }
         }
         next = Next.WORD;
@@ -255,6 +279,7 @@ final class ShellParser {
             }
             heredoc.command().heredoc = body.toString();
             heredoc.command().heredocExpands = !heredoc.quoted();
+            if (!heredoc.quoted()) heredoc.command().substitutions.addAll(substitutionsIn(body.toString()));
         }
         heredocs.clear();
     }

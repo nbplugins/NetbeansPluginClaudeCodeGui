@@ -6,6 +6,7 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -320,7 +321,7 @@ public final class BashFileWriteDetector {
         if (name.equals("xargs")) {
             int i = 0;
             while (i < args.size() && args.get(i).startsWith("-")) {
-                i += args.get(i).matches("-[IaEnPLsd]") ? 2 : 1;
+                i += takesNextWord(args.get(i)) ? 2 : 1;
             }
             if (i >= args.size()) return Result.PASS;
             List<String> rest = new ArrayList<>(args.subList(i, args.size()));
@@ -357,6 +358,17 @@ public final class BashFileWriteDetector {
         if (PYTHON.matcher(name).matches()) return interpreter(false, args, command, bulk);
         if (name.equals("node") || name.equals("nodejs")) return interpreter(true, args, command, bulk);
         return Result.PASS;
+    }
+
+    /** Whether an {@code xargs} option is followed by its value. */
+    private static boolean takesNextWord(String option) {
+        if (option.startsWith("--")) {
+            return option.matches("--(max-args|max-procs|max-chars|delimiter|arg-file|process-slot-var)");
+        }
+        for (int k = 1; k < option.length(); k++) {
+            if ("IaEnPLsd".indexOf(option.charAt(k)) >= 0) return k == option.length() - 1;
+        }
+        return false;
     }
 
     private void changeDirectory(String name, List<String> args) {
@@ -432,12 +444,17 @@ public final class BashFileWriteDetector {
     }
 
     private Result nestedShell(List<String> args, ShellParser.Command command, int depth, boolean bulk) {
+        boolean commandString = false;
         for (int i = 0; i < args.size(); i++) {
             String arg = args.get(i);
-            if (arg.startsWith("-") && !arg.startsWith("--") && arg.contains("c")) {
-                return i + 1 < args.size() ? subshell(args.get(i + 1), depth, bulk) : Result.PASS;
-            }
-            if (!arg.startsWith("-")) {
+            if (arg.equals("--rcfile") || arg.equals("--init-file")) {
+                i++;
+            } else if (arg.matches("[-+][A-Za-z]+")) {
+                commandString |= arg.startsWith("-") && arg.indexOf('c') > 0;
+                // -o and -O take the name of an option
+                if (arg.endsWith("o") || arg.endsWith("O")) i++;
+            } else if (!arg.startsWith("-")) {
+                if (commandString) return subshell(arg, depth, bulk);
                 String script = scriptOutsideProject(arg);
                 return script == null ? Result.PASS : subshell(script, depth, bulk);
             }
@@ -532,10 +549,11 @@ public final class BashFileWriteDetector {
     // --- script level ------------------------------------------------------
 
     private Result python(String code, boolean bulk) {
-        bulk |= SCRIPT_BULK.matcher(code).find();
+        String bare = maskText(code, false);
+        bulk |= SCRIPT_BULK.matcher(bare).find();
         boolean writesElsewhere = false;
         boolean unknownOpen = false;
-        Matcher open = PY_OPEN.matcher(code);
+        Matcher open = PY_OPEN.matcher(bare);
         while (open.find()) {
             String receiver = open.group(1);
             if ("os".equals(receiver)) continue; // judged by PY_RISK
@@ -571,16 +589,19 @@ public final class BashFileWriteDetector {
                 return edit(bulk);
             }
         }
-        Matcher pathWrite = PY_PATH_WRITE.matcher(code);
+        Matcher pathWrite = PY_PATH_WRITE.matcher(bare);
         while (pathWrite.find()) {
-            if (pathWrite.group(1) == null || isProjectExpression(pathWrite.group(1), code)) return edit(bulk);
+            if (pathWrite.group(1) == null
+                    || isProjectExpression(code.substring(pathWrite.start(1), pathWrite.end(1)), code)) {
+                return edit(bulk);
+            }
         }
-        if (PY_OTHER_WRITE.matcher(code).find()) return edit(bulk);
+        if (PY_OTHER_WRITE.matcher(bare).find()) return edit(bulk);
 
         // open(...).write() to a target outside the project is not a reason to ask
-        String rest = writesElsewhere ? code.replaceAll("\\.write(lines)?\\s*\\(", "(") : code;
+        String rest = writesElsewhere ? bare.replaceAll("\\.write(lines)?\\s*\\(", "(") : bare;
         if (unknownOpen || PY_RISK.matcher(rest).find()) return new Result(Verdict.ASK, code);
-        Matcher imports = PY_IMPORT.matcher(code);
+        Matcher imports = PY_IMPORT.matcher(bare);
         while (imports.find()) {
             String names = imports.group(1) != null ? imports.group(1) : imports.group(2);
             for (String name : names.split(",")) {
@@ -596,9 +617,10 @@ public final class BashFileWriteDetector {
     }
 
     private Result javaScript(String code, boolean bulk) {
-        if (writesProjectFile(code)) return edit(bulk || SCRIPT_BULK.matcher(code).find());
+        String bare = maskText(code, true);
+        if (writesProjectFile(code, bare)) return edit(bulk || SCRIPT_BULK.matcher(bare).find());
         boolean unknownOpen = false;
-        Matcher open = JS_OPEN.matcher(code);
+        Matcher open = JS_OPEN.matcher(bare);
         while (code.contains("fs") && open.find()) {
             List<String> arguments = arguments(code, open.end());
             if (arguments.size() < 2) continue; // opened for reading
@@ -608,16 +630,69 @@ public final class BashFileWriteDetector {
             if (value != null && !value.matches(".*[wa+].*")) continue;
             if (!isProjectExpression(arguments.get(0), code)) continue;
             if (value == null) unknownOpen = true;
-            else return edit(bulk || SCRIPT_BULK.matcher(code).find());
+            else return edit(bulk || SCRIPT_BULK.matcher(bare).find());
         }
-        if (unknownOpen || JS_RISK.matcher(code).find()) return new Result(Verdict.ASK, code);
+        if (unknownOpen || JS_RISK.matcher(bare).find()) return new Result(Verdict.ASK, code);
         Matcher imports = JS_IMPORT.matcher(code);
         while (imports.find()) {
+            if (bare.charAt(imports.start()) != code.charAt(imports.start())) continue; // quoted or commented
             if (!JS_SAFE_MODULES.contains(imports.group(1).replaceFirst("^node:", ""))) {
                 return new Result(Verdict.ASK, code);
             }
         }
         return Result.PASS;
+    }
+
+    /**
+     * Blanks the contents of string literals and comments, keeping positions, so
+     * that names mentioned there are not taken for calls. Interpolated
+     * expressions of f-strings and template literals are code and are kept.
+     *
+     * @param code script text
+     * @param js   {@code true} for JavaScript, {@code false} for Python
+     */
+    private static String maskText(String code, boolean js) {
+        char[] bare = code.toCharArray();
+        int length = bare.length;
+        char previous = '('; // last significant character, to tell a regex from a division
+        for (int i = 0; i < length; i++) {
+            char c = code.charAt(i);
+            int end;
+            if (js ? code.startsWith("//", i) : c == '#') {
+                end = code.indexOf('\n', i);
+                end = end < 0 ? length : end;
+                Arrays.fill(bare, i, end, ' ');
+            } else if (js && code.startsWith("/*", i)) {
+                end = code.indexOf("*/", i + 2);
+                end = end < 0 ? length : end + 2;
+                Arrays.fill(bare, i, end, ' ');
+            } else if (c == '\'' || c == '"' || (js && c == '`')
+                    || (js && c == '/' && "(,=:[!&|?{};".indexOf(previous) >= 0)) {
+                String quote = !js && code.startsWith(String.valueOf(c).repeat(3), i)
+                        ? String.valueOf(c).repeat(3) : String.valueOf(c);
+                boolean interpolated = c == '`'
+                        || (!js && i > 0 && code.substring(Math.max(0, i - 2), i).toLowerCase().contains("f"));
+                int field = 0;
+                for (end = i + quote.length(); end < length && !code.startsWith(quote, end); end++) {
+                    char inner = code.charAt(end);
+                    if (interpolated && inner == '{' && (c != '`' || field > 0 || code.charAt(end - 1) == '$')) {
+                        field++;
+                    } else if (field > 0 && inner == '}') {
+                        field--;
+                    } else if (field == 0) {
+                        bare[end] = ' ';
+                        if (inner == '\\' && end + 1 < length) bare[++end] = ' ';
+                    }
+                }
+                end = Math.min(length, end + quote.length());
+                previous = c;
+            } else {
+                if (!Character.isWhitespace(c)) previous = c;
+                continue;
+            }
+            i = end - 1;
+        }
+        return new String(bare);
     }
 
     /**
@@ -655,15 +730,15 @@ public final class BashFileWriteDetector {
     }
 
     /** Whether Node code writes a file that is not known to be outside the project. */
-    private boolean writesProjectFile(String code) {
-        Matcher write = JS_WRITE.matcher(code);
+    private boolean writesProjectFile(String code, String bare) {
+        Matcher write = JS_WRITE.matcher(bare);
         while (write.find()) {
-            Matcher call = JS_WRITE_CALL.matcher(code);
+            Matcher call = JS_WRITE_CALL.matcher(bare);
             if (call.find(write.end())) {
-                String target = call.group(1);
+                String target = code.substring(call.start(1), call.end(1));
                 // 1 and 2 are the standard output and error descriptors
                 if (!target.equals("1") && !target.equals("2") && isProjectExpression(target, code)) return true;
-            } else if (!JS_BINDING.matcher(code).find(write.end())) {
+            } else if (!JS_BINDING.matcher(bare).find(write.end())) {
                 return true; // aliased, so the target cannot be seen
             }
         }
@@ -745,13 +820,14 @@ public final class BashFileWriteDetector {
     private String expand(String word) {
         String text = word.equals("~") || word.startsWith("~/")
                 ? variables.get("HOME") + word.substring(1) : word;
-        return VARIABLE.matcher(text).replaceAll(match -> {
+        String expanded = VARIABLE.matcher(text).replaceAll(match -> {
             String name = match.group(1) != null ? match.group(1) : match.group(2);
             String value = name.equals("PWD") ? dir.toString()
                     : name.equals("OLDPWD") ? (oldDir == null ? null : oldDir.toString())
                     : variables.get(name);
             return Matcher.quoteReplacement(value != null ? value : match.group());
         });
+        return expanded.replace(ShellParser.LITERAL_DOLLAR, '$');
     }
 
     private Path resolve(String file) {
