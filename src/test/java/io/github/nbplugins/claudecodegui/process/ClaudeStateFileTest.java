@@ -187,20 +187,24 @@ class ClaudeStateFileTest {
 
     @Test
     void pathFollowsTheProcessEnvironment() {
-        Map<String, String> homes = Map.of("HOME", "/home/u", "USERPROFILE", "/users/w");
-        assertEquals(Path.of("/home/u", ".claude.json"), path(homes, false));
-        assertEquals(Path.of("/users/w", ".claude.json"), path(homes, true));
-        assertEquals(Path.of("/cfg", ".claude.json"),
-                path(Map.of("CLAUDE_CONFIG_DIR", "/cfg", "HOME", "/home/u"), false));
-        assertEquals(Path.of("/home/u", ".claude.json"),
-                path(Map.of("CLAUDE_CONFIG_DIR", "", "HOME", "/home/u"), false));
+        // Absolute on every platform, unlike a literal such as /home/u
+        Path home = dir.resolve("home");
+        Path profile = dir.resolve("win");
+        Path cfg = dir.resolve("cfg");
+        Map<String, String> homes = Map.of("HOME", home.toString(), "USERPROFILE", profile.toString());
+        assertEquals(home.resolve(".claude.json"), path(homes, false));
+        assertEquals(profile.resolve(".claude.json"), path(homes, true));
+        assertEquals(cfg.resolve(".claude.json"),
+                path(Map.of("CLAUDE_CONFIG_DIR", cfg.toString(), "HOME", home.toString()), false));
+        assertEquals(home.resolve(".claude.json"),
+                path(Map.of("CLAUDE_CONFIG_DIR", "", "HOME", home.toString()), false));
         assertEquals(Path.of(System.getProperty("user.home"), ".claude.json"),
                 path(Map.of("HOME", ""), false));
     }
 
     /** The session directory does not matter for absolute paths. */
     private Path path(Map<String, String> env, boolean windows) {
-        return ClaudeStateFile.path(env, dir.toString(), windows);
+        return ClaudeStateFile.path(env, dir.resolve("session").toString(), windows);
     }
 
     @Test
