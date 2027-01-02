@@ -406,7 +406,8 @@ public final class ClaudeCodeOptionsPanel extends JPanel {
         // --- Claude Code's diff panel ---
         hideDiffPanelCheckBox = new javax.swing.JCheckBox("Hide Claude Code's diff panel");
         hideDiffPanelCheckBox.setToolTipText("<html>Keeps Claude Code from splitting the terminal to show changes."
-                + "<br>Turning this off does not reopen the panel: type /diff.</html>");
+                + "<br>Turning this off does not reopen the panel: type /diff."
+                + "<br>The side panel needs /tui fullscreen and a terminal at least 110 columns wide.</html>");
         GridBagConstraints diffPanelGbc = gbc(0, row, false);
         diffPanelGbc.gridwidth = 2;
         form.add(hideDiffPanelCheckBox, diffPanelGbc);
