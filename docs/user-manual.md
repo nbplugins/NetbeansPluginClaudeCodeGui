@@ -452,6 +452,7 @@ When **Auto** is selected, the plugin picks the first installed font from this p
 | MCP server port | 28991 | Port for the internal MCP SSE server. Change only if 28991 conflicts. Requires IDE restart. |
 | Enable MCP integration | On | When unchecked, the `--mcp-config` flag is not passed to `claude`. Hooks (PreToolUse) are always configured regardless of this setting. Disable only if MCP causes issues. |
 | File edits through Edit/Write | Prompt and guard | Makes Claude edit files with Edit/Write so the IDE can show a diff: **Off**, **Prompt only**, **Prompt and guard**, **Prompt and strict guard** (rejects bulk edits too). See [Edits made through the shell](#edits-made-through-the-shell). |
+| Hide Claude Code's diff panel | On | Stops Claude Code from splitting the terminal to show changes, which duplicates the IDE diff. Before a session the plugin adds `"diffSidebarOpen": false` to the profile's `.claude.json` if the key is absent. Turning the setting off does not reopen a hidden panel: type `/diff`, which Claude Code remembers. |
 | History max depth | 200 | Maximum number of history entries kept per working directory. |
 | History TTL (days) | 0 | Number of days after which history entries expire. 0 = keep forever. |
 | Session list limit | 30 | Maximum number of past sessions shown in the session selector table. |

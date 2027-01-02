@@ -258,6 +258,7 @@ After any action the originating `ClaudeSessionTab` is re-activated automaticall
 |---------|---------------|---------|-------------|
 | "Start new session when opening with Claude" checkbox | `contextMenuSessionMode` | `CONTINUE_LAST` | Checked → `SessionMode.NEW`; unchecked → `SessionMode.CONTINUE_LAST`. Controls the mode used by the toolbar button and project context menu. |
 | "Enable plan mode" checkbox | `planModeEnabled` | true | Controls plan mode in new sessions through the `cc-plugin-plan@builtin` override; when off, "Plan Mode" is hidden from the edit mode combo. |
+| "Hide Claude Code's diff panel" checkbox (Advanced tab) | `hideDiffPanel` | true | Before a session, adds `diffSidebarOpen: false` to the profile's `.claude.json` if the key is absent; never removed (Claude Code keeps the choice). `/diff` toggles the panel. |
 | "Session list limit" spinner (1–500) | `sessionListLimit` | 30 | Max number of past sessions shown in the resume list. |
 
 **Note:** Changes to profile connection parameters (API key, base URL, proxy settings) take effect only after restarting the session. This applies to all connection types, including OpenAI Compatible Proxy.

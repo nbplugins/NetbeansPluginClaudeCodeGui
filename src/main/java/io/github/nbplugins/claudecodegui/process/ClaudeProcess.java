@@ -177,6 +177,15 @@ public final class ClaudeProcess {
         Map<String, String> env = buildEnv(profile, ClaudeCodePreferences.getProfilesDir());
         effectiveConfigDir = configDirFrom(env);
 
+        if (ClaudeCodePreferences.isDiffPanelHidden()) {
+            try {
+                ClaudeStateFile.hideDiffPanel(ClaudeStateFile.path(env, workingDir));
+            } catch (IOException e) {
+                LOG.warning("Could not hide the diff panel in .claude.json: "
+                        + SettingsWarnings.reason(e));
+            }
+        }
+
         // OpenAI proxy: register session and inject ANTHROPIC_BASE_URL pointing to internal proxy
         if (profile != null
                 && profile.getConnectionType() == ClaudeProfile.ConnectionType.OPENAI_PROXY) {
@@ -972,7 +981,7 @@ public final class ClaudeProcess {
      * Parses a settings file, with or without a byte order mark. Anything that a
      * rewrite would lose, including text after the object, is an error.
      */
-    private static ObjectNode parseSettings(String content) throws IOException {
+    static ObjectNode parseSettings(String content) throws IOException {
         String json = content.startsWith("\uFEFF") ? content.substring(1) : content;
         if (MAPPER.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                 .readTree(json) instanceof ObjectNode root) {

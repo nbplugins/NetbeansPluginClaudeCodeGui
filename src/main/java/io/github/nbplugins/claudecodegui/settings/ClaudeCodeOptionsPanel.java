@@ -112,6 +112,7 @@ public final class ClaudeCodeOptionsPanel extends JPanel {
     private JSpinner hangTimeoutSpinner;
     /** Checkbox to enable MCP integration (pass --mcp-config flag). */
     private javax.swing.JCheckBox mcpEnabledCheckBox;
+    private javax.swing.JCheckBox hideDiffPanelCheckBox;
     /** Combo box for making Claude edit files with Edit/Write. */
     private JComboBox<FileEditGuardMode> fileEditGuardCombo;
 
@@ -402,6 +403,15 @@ public final class ClaudeCodeOptionsPanel extends JPanel {
         form.add(fileEditGuardCombo, gbc(1, row, false));
         row++;
 
+        // --- Claude Code's diff panel ---
+        hideDiffPanelCheckBox = new javax.swing.JCheckBox("Hide Claude Code's diff panel");
+        hideDiffPanelCheckBox.setToolTipText("<html>Keeps Claude Code from splitting the terminal to show changes."
+                + "<br>Turning this off does not reopen the panel: type /diff.</html>");
+        GridBagConstraints diffPanelGbc = gbc(0, row, false);
+        diffPanelGbc.gridwidth = 2;
+        form.add(hideDiffPanelCheckBox, diffPanelGbc);
+        row++;
+
         // --- history max depth ---
         form.add(new JLabel("History max depth:"), gbc(0, row, false));
         historyMaxDepthSpinner = new JSpinner(new SpinnerNumberModel(
@@ -527,6 +537,7 @@ public final class ClaudeCodeOptionsPanel extends JPanel {
         choiceMenuFocusCombo.setSelectedIndex(focusIdx >= 0 ? focusIdx : 0);
         hangTimeoutSpinner.setValue(ClaudeCodePreferences.getHangTimeoutSeconds());
         mcpEnabledCheckBox.setSelected(ClaudeCodePreferences.isMcpEnabled());
+        hideDiffPanelCheckBox.setSelected(ClaudeCodePreferences.isDiffPanelHidden());
         fileEditGuardCombo.setSelectedItem(ClaudeCodePreferences.getFileEditGuardMode());
 
         String sendVal    = ClaudeCodePreferences.getSendKey();
@@ -577,6 +588,7 @@ public final class ClaudeCodeOptionsPanel extends JPanel {
                         : ClaudeCodePreferences.DEFAULT_CHOICE_MENU_FOCUS_MODE);
         ClaudeCodePreferences.setHangTimeoutSeconds((Integer) hangTimeoutSpinner.getValue());
         ClaudeCodePreferences.setMcpEnabled(mcpEnabledCheckBox.isSelected());
+        ClaudeCodePreferences.setDiffPanelHidden(hideDiffPanelCheckBox.isSelected());
         ClaudeCodePreferences.setFileEditGuardMode((FileEditGuardMode) fileEditGuardCombo.getSelectedItem());
         ClaudeCodePreferences.setSendKey(selectedValue(sendRadios));
         ClaudeCodePreferences.setNewlineKey(selectedValue(newlineRadios));
