@@ -1,4 +1,4 @@
-# 1.4
+# 1.4.1 (2027-01-02)
 - Added a "Hide Claude Code's diff panel" setting (on by default, Options → Advanced) that stops Claude Code from splitting the terminal to show changes; type `/diff` to open the panel (the side panel needs `/tui fullscreen` and a terminal at least 110 columns wide)
 - Fixed the project's `.claude/settings.local.json` being collapsed into a single line when a session starts or stops, and a file the plugin cannot read (for example with a comment or a trailing comma) being overwritten or deleted: it is now left unchanged, and you are notified what the session goes without or that the plugin's entries are still in it
 - Fixed a diff and a choice menu hiding each other for good, and a diff staying open after you interrupted Claude or it stopped waiting for an answer
